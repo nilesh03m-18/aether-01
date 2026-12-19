@@ -2,6 +2,8 @@ import * as THREE from "three/webgpu";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { bloom } from "three/addons/tsl/display/BloomNode.js";
 import { emissive, mrt, output, pass } from "three/tsl";
+import type { AetherAudioEngine } from "@/audio/audioEngine";
+import { createEmptyAudioFeatures, type AudioFeatures } from "@/audio/fftMath";
 import { useAetherStore } from "@/store/useAetherStore";
 import { createContainmentRing, type ContainmentRing } from "./containmentRing";
 import { createFerroFieldGraph, createFerroGeometry } from "./ferroField";
@@ -31,7 +33,7 @@ import {
 const HERO_CAMERA_POS: readonly [number, number, number] = [0, 3.05, 4.45];
 const HERO_CAMERA_TARGET: readonly [number, number, number] = [0, 0, 0];
 const WARMUP_GRACE_MS = 5000;
-const TELEMETRY_INTERVAL_MS = 250;
+const TELEMETRY_INTERVAL_MS = 84;
 const ADAPTIVE_CHECK_INTERVAL_MS = 1200;
 
 interface BackendShape {
@@ -45,6 +47,7 @@ interface BackendShape {
  */
 export class AetherEngine {
   private readonly container: HTMLElement;
+  private readonly audioEngine: AetherAudioEngine | null;
   private disposed = false;
 
   private renderer: THREE.WebGPURenderer | null = null;
@@ -95,6 +98,8 @@ export class AetherEngine {
 
   // Pre-allocated magnetic dipole pointer raycasting state (ZERO GC in loop)
   private readonly dipoleState = createInitialDipoleState();
+  private readonly liveAudio: AudioFeatures = createEmptyAudioFeatures();
+  private readonly frozenAudio: AudioFeatures = createEmptyAudioFeatures();
   private readonly pointerNdc = new THREE.Vector2(0, 0);
   private readonly raycaster = new THREE.Raycaster();
   private readonly dipolePlane = new THREE.Plane();
@@ -106,8 +111,9 @@ export class AetherEngine {
   private pointerActive = false;
   private lastResetToken = 0;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, audioEngine: AetherAudioEngine | null = null) {
     this.container = container;
+    this.audioEngine = audioEngine;
     const state = useAetherStore.getState();
     this.activeMaterial = state.activeMaterial;
     this.frozen = state.frozen;
@@ -239,6 +245,7 @@ export class AetherEngine {
 
     useAetherStore.getState().setTelemetry({
       dipoleTesla: this.dipoleState.dipoleTesla,
+      peakHz: 0,
       fps: 60,
       dpr: this.currentDpr,
     });
@@ -269,12 +276,37 @@ export class AetherEngine {
         this.frozen = state.frozen;
         if (this.frozen) {
           this.freezeTimestamp = this.elapsed;
-        }
-        if (this.ferroUniforms) {
-          this.ferroUniforms.uFrozen.value = this.frozen ? 1.0 : 0.0;
-          if (this.frozen) {
+          this.frozenAudio.bass = this.liveAudio.bass;
+          this.frozenAudio.mid = this.liveAudio.mid;
+          this.frozenAudio.treble = this.liveAudio.treble;
+          this.frozenAudio.pulse = this.liveAudio.pulse;
+          this.frozenAudio.energy = this.liveAudio.energy;
+          this.frozenAudio.peakHz = this.liveAudio.peakHz;
+          this.frozenAudio.rms = this.liveAudio.rms;
+
+          if (this.ferroUniforms) {
+            this.ferroUniforms.uFrozen.value = 1.0;
             this.ferroUniforms.uFreezeTime.value = this.freezeTimestamp;
+            this.ferroUniforms.uBass.value = this.frozenAudio.bass;
+            this.ferroUniforms.uMid.value = this.frozenAudio.mid;
+            this.ferroUniforms.uTreble.value = this.frozenAudio.treble;
+            this.ferroUniforms.uPulse.value = this.frozenAudio.pulse;
+            this.ferroUniforms.uAudioEnergy.value = this.frozenAudio.energy;
           }
+
+          useAetherStore.getState().setFrozenAudioSnapshot({
+            time: this.freezeTimestamp,
+            bass: this.frozenAudio.bass,
+            mid: this.frozenAudio.mid,
+            treble: this.frozenAudio.treble,
+            pulse: this.frozenAudio.pulse,
+            energy: this.frozenAudio.energy,
+          });
+        } else {
+          if (this.ferroUniforms) {
+            this.ferroUniforms.uFrozen.value = 0.0;
+          }
+          useAetherStore.getState().setFrozenAudioSnapshot(null);
         }
       }
 
@@ -423,6 +455,10 @@ export class AetherEngine {
       this.fpsSampleAccum = 0;
     }
 
+    // Zero-allocation live audio FFT sampling (always active for telemetry)
+    const storeState = useAetherStore.getState();
+    this.audioEngine?.sampleInto(dt, storeState.reactivityGain, this.liveAudio);
+
     // Advance core sculpture clock when unfrozen
     if (!this.frozen) {
       this.elapsed += dt;
@@ -455,7 +491,24 @@ export class AetherEngine {
         this.dipoleState.vel[2],
       );
       ferroUniforms.uDipoleStrength.value = this.dipoleState.strength;
+      ferroUniforms.uBass.value = this.liveAudio.bass;
+      ferroUniforms.uMid.value = this.liveAudio.mid;
+      ferroUniforms.uTreble.value = this.liveAudio.treble;
+      ferroUniforms.uPulse.value = this.liveAudio.pulse;
+      ferroUniforms.uAudioEnergy.value = this.liveAudio.energy;
     }
+
+    // Bidirectional magnetic drone modulation (works while frozen too)
+    const dVx = this.dipoleState.vel[0];
+    const dVy = this.dipoleState.vel[1];
+    const dVz = this.dipoleState.vel[2];
+    const dipoleSpeed = Math.min(1, Math.hypot(dVx, dVy, dVz) / 6.5);
+    this.audioEngine?.modulateDrone(
+      this.dipoleState.strength,
+      dipoleSpeed,
+      this.activeMaterial,
+      storeState.droneIntensity,
+    );
 
     // Smooth 450ms material morph (works even while sculpture is frozen!)
     if (this.isMorphing) {
@@ -473,8 +526,10 @@ export class AetherEngine {
       }
     }
 
-    // Update dual-gimbal containment ring
-    ring.update(dt, this.elapsed, this.frozen, this.dipoleState.strength);
+    // Update dual-gimbal containment ring with subtle audio surge
+    const ringBass = this.frozen ? this.frozenAudio.bass : this.liveAudio.bass;
+    const ringPulse = this.frozen ? this.frozenAudio.pulse : this.liveAudio.pulse;
+    ring.update(dt, this.elapsed, this.frozen, this.dipoleState.strength, ringBass, ringPulse);
 
     // Smooth animated camera reset on double-click or `R`
     if (this.cameraResetActive) {
@@ -496,11 +551,12 @@ export class AetherEngine {
     // Adaptive DPR check (strictly gated by 5s warmup grace period)
     this.updateAdaptiveDpr(nowMs);
 
-    // Throttled Zustand telemetry update (~4Hz)
+    // Throttled Zustand telemetry update (~12Hz)
     if (nowMs - this.lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
       this.lastTelemetryMs = nowMs;
       useAetherStore.getState().setTelemetry({
         dipoleTesla: this.dipoleState.dipoleTesla,
+        peakHz: Math.round(this.liveAudio.peakHz),
         fps: Math.max(1, Math.round(this.smoothedFps)),
         dpr: this.currentDpr,
       });

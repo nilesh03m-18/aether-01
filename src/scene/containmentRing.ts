@@ -7,6 +7,8 @@ export interface ContainmentRing {
     elapsed: number,
     frozen: boolean,
     dipoleIntensity: number,
+    audioBass?: number,
+    audioPulse?: number,
   ) => void;
   dispose: () => void;
 }
@@ -549,16 +551,28 @@ export function createContainmentRing(): ContainmentRing {
 
   return {
     group,
-    update: (dt, _elapsed, frozen, dipoleIntensity) => {
+    update: (
+      dt,
+      _elapsed,
+      frozen,
+      dipoleIntensity,
+      audioBass = 0,
+      audioPulse = 0,
+    ) => {
       const safeDt = Math.min(Math.max(dt, 0), 0.05);
-      const targetVel = frozen ? 0 : 0.085 + dipoleIntensity * 0.055;
+      const targetVel = frozen
+        ? 0
+        : 0.085 +
+          dipoleIntensity * 0.055 +
+          audioBass * 0.14 +
+          audioPulse * 0.28;
       angularVelocity += (targetVel - angularVelocity) * (1 - Math.exp(-safeDt * 4.5));
 
       spinAngle += angularVelocity * safeDt;
       innerSpinGroup.rotation.y = -spinAngle;
 
       if (!frozen) {
-        tiltPhase += safeDt * (0.42 + dipoleIntensity * 0.18);
+        tiltPhase += safeDt * (0.42 + dipoleIntensity * 0.18 + audioBass * 0.16);
         outerDrift += safeDt * 0.025;
       }
 
@@ -573,7 +587,8 @@ export function createContainmentRing(): ContainmentRing {
       group.rotation.y = Math.sin(outerDrift) * 0.08;
 
       // Subtle optical brightness response on the icy platinum-white calibration ticks
-      calibrationMarkerMat.emissiveIntensity = 2.0 + dipoleIntensity * 0.85;
+      calibrationMarkerMat.emissiveIntensity =
+        2.0 + dipoleIntensity * 0.85 + audioBass * 0.45 + audioPulse * 0.9;
     },
     dispose: () => {
       for (const g of geometries) g.dispose();

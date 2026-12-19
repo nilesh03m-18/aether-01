@@ -36,7 +36,8 @@ export function createFerroMaterial(
   field: FerroFieldGraph,
   initialParams: MaterialParams,
 ): FerroMaterialController {
-  const { uTime, uFreezeTime, uFrozen } = field.uniforms;
+  const { uTime, uFreezeTime, uFrozen, uTreble, uPulse, uAudioEnergy } =
+    field.uniforms;
   const effTime = select(uFrozen.greaterThan(0.5), uFreezeTime, uTime);
 
   const uBaseColor = uniform(
@@ -83,7 +84,10 @@ export function createFerroMaterial(
   const rz = sin(localDir.x.mul(35.0).add(rippleT.mul(0.75))).mul(
     cos(localDir.y.mul(28.0).sub(rippleT.mul(1.1))),
   );
-  const capillaryPerturb = vec3(rx, ry, rz).mul(uCapillaryWeight.mul(0.032));
+  const capillaryAmp = uCapillaryWeight
+    .mul(0.032)
+    .add(uTreble.mul(float(0.022).add(uCapillaryWeight.mul(0.028))));
+  const capillaryPerturb = vec3(rx, ry, rz).mul(capillaryAmp);
   const localNormalShaded = normalize(baseNormal.add(capillaryPerturb));
   const viewNormalNode = transformNormalToView(localNormalShaded);
 
@@ -154,10 +158,14 @@ export function createFerroMaterial(
   const causticHue = mix(plasmaCyan, plasmaAmber, causticMix.mul(0.46));
 
   // Crisp luminous filaments concentrated in spike roots & Fresnel grazing edges
+  const audioCausticBoost = float(1.0)
+    .add(uAudioEnergy.mul(0.45))
+    .add(uPulse.mul(0.25));
   const plasmaCore = valleyBand
     .mul(filamentPattern.mul(1.65).add(0.22))
     .add(fresnel.mul(0.42))
-    .mul(causticPulse);
+    .mul(causticPulse)
+    .mul(audioCausticBoost);
   const plasmaEmissiveNode = causticHue.mul(plasmaCore).mul(uPlasmaWeight.mul(1.55));
 
   const material = new THREE.MeshPhysicalNodeMaterial({

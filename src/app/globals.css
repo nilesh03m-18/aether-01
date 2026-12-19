@@ -130,3 +130,66 @@ body {
     box-shadow 450ms ease,
     border-color 450ms ease;
 }
+
+/* Hairline smoked-crystal Liquid Glass range slider */
+.liquid-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 2px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.16);
+  outline: none;
+  cursor: pointer;
+}
+
+.liquid-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #ffffff 0%, #dbeafe 100%);
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  box-shadow:
+    0 1px 4px rgba(0, 0, 0, 0.55),
+    0 0 8px rgba(186, 230, 253, 0.35);
+  transition: transform 140ms ease;
+}
+
+.liquid-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.22);
+}
+
+.liquid-slider::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  background: linear-gradient(180deg, #ffffff 0%, #dbeafe 100%);
+  border: 1px solid rgba(255, 255, 255, 0.65);
+  box-shadow:
+    0 1px 4px rgba(0, 0, 0, 0.55),
+    0 0 8px rgba(186, 230, 253, 0.35);
+  transition: transform 140ms ease;
+}
+
+.liquid-slider::-moz-range-track {
+  height: 2px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+@keyframes aether-cyan-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
+}
+
+.aether-pulse-dot {
+  animation: aether-cyan-pulse 1.6s ease-in-out infinite;
+}

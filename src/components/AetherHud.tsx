@@ -1,38 +1,117 @@
 "use client";
 
-import type { CSSProperties } from "react";
-import { HelpCircle, Mic, Volume2, X } from "lucide-react";
+import {
+  useEffect,
+  useRef,
+  type ChangeEvent,
+  type CSSProperties,
+} from "react";
+import {
+  HelpCircle,
+  Mic,
+  Pause,
+  Play,
+  Repeat,
+  Upload,
+  Volume2,
+  VolumeX,
+  Waves,
+  X,
+} from "lucide-react";
+import type { AetherAudioEngine } from "@/audio/audioEngine";
 import {
   MATERIAL_ORDER,
   MATERIAL_PRESETS,
 } from "@/scene/materialPresets";
-import { useAetherStore } from "@/store/useAetherStore";
+import {
+  useAetherStore,
+  type AudioSheetTab,
+} from "@/store/useAetherStore";
+
+interface AetherHudProps {
+  getAudioEngine: () => AetherAudioEngine;
+}
+
+const AUDIO_TABS: ReadonlyArray<{ id: AudioSheetTab; label: string }> = [
+  { id: "drone", label: "Drone" },
+  { id: "file", label: "File" },
+  { id: "mic", label: "Mic" },
+];
 
 const SHORTCUTS: ReadonlyArray<{ action: string; binding: string }> = [
   { action: "Magnet", binding: "MOVE" },
   { action: "Orbit", binding: "DRAG" },
   { action: "Zoom", binding: "SCROLL" },
   { action: "Material", binding: "1–4" },
+  { action: "Magnetic Drone", binding: "D" },
+  { action: "Mute Audio", binding: "M" },
+  { action: "Drop Audio", binding: "DRAG FILE" },
   { action: "Freeze", binding: "SPACE" },
   { action: "Reset View", binding: "R / DBL-CLICK" },
 ];
 
-export function AetherHud() {
+function formatTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+export function AetherHud({ getAudioEngine }: AetherHudProps) {
   const activeMaterial = useAetherStore((s) => s.activeMaterial);
   const frozen = useAetherStore((s) => s.frozen);
   const backend = useAetherStore((s) => s.backend);
   const audioMode = useAetherStore((s) => s.audioMode);
+  const audioSheetOpen = useAetherStore((s) => s.audioSheetOpen);
+  const audioSheetTab = useAetherStore((s) => s.audioSheetTab);
+  const muted = useAetherStore((s) => s.muted);
+  const masterVolume = useAetherStore((s) => s.masterVolume);
+  const reactivityGain = useAetherStore((s) => s.reactivityGain);
+  const micSensitivity = useAetherStore((s) => s.micSensitivity);
+  const droneIntensity = useAetherStore((s) => s.droneIntensity);
+  const fileState = useAetherStore((s) => s.fileState);
+  const audioToast = useAetherStore((s) => s.audioToast);
   const helpOpen = useAetherStore((s) => s.helpOpen);
   const telemetry = useAetherStore((s) => s.telemetry);
 
   const setMaterial = useAetherStore((s) => s.setMaterial);
   const toggleFrozen = useAetherStore((s) => s.toggleFrozen);
-  const setAudioMode = useAetherStore((s) => s.setAudioMode);
+  const setAudioSheetOpen = useAetherStore((s) => s.setAudioSheetOpen);
+  const toggleAudioSheet = useAetherStore((s) => s.toggleAudioSheet);
+  const setAudioSheetTab = useAetherStore((s) => s.setAudioSheetTab);
+  const setReactivityGain = useAetherStore((s) => s.setReactivityGain);
+  const setAudioToast = useAetherStore((s) => s.setAudioToast);
   const toggleHelp = useAetherStore((s) => s.toggleHelp);
   const setHelpOpen = useAetherStore((s) => s.setHelpOpen);
 
+  const topRightClusterRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Dismiss Audio Sheet on click outside the top-right cluster
+  useEffect(() => {
+    if (!audioSheetOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const cluster = topRightClusterRef.current;
+      if (cluster && !cluster.contains(e.target as Node)) {
+        setAudioSheetOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [audioSheetOpen, setAudioSheetOpen]);
+
+  // Auto-dismiss calm micro-toast after 4.5s
+  useEffect(() => {
+    if (!audioToast) return;
+    const timer = window.setTimeout(() => {
+      setAudioToast(null);
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [audioToast, setAudioToast]);
+
   const activePreset = MATERIAL_PRESETS[activeMaterial];
   const activeIndex = MATERIAL_ORDER.indexOf(activeMaterial);
+  const activeTabIndex = AUDIO_TABS.findIndex((t) => t.id === audioSheetTab);
 
   const glassThemeVars = {
     "--glass-rim": activePreset.hudRim.borderColor,
@@ -61,11 +140,34 @@ export function AetherHud() {
         ? "0 0 10px rgba(110, 231, 183, 0.78)"
         : "none";
 
+  const audioButtonActive =
+    audioMode === "drone" || audioMode === "file" || audioSheetOpen;
+
+  const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    void getAudioEngine().loadAndPlayFile(file);
+  };
+
+  const peakLabel =
+    telemetry.peakHz > 0 ? `PEAK ${telemetry.peakHz} HZ` : "PEAK — HZ";
+
   return (
     <div
       style={glassThemeVars}
       className="pointer-events-none fixed inset-0 z-10 overflow-hidden"
     >
+      {/* Hidden local file input for Audio sheet picker */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a"
+        onChange={handleFileChange}
+        className="hidden"
+        aria-hidden="true"
+      />
+
       {/* Top-Left Floating Pill: Identity & Live Backend */}
       <div className="pointer-events-auto absolute top-5 left-5">
         <div className="liquid-glass flex items-center gap-3 rounded-full px-4 py-2">
@@ -89,37 +191,57 @@ export function AetherHud() {
         </div>
       </div>
 
-      {/* Top-Right Floating Cluster: Audio Hooks + Frosted Liquid-Silver Freeze CTA */}
-      <div className="pointer-events-auto absolute top-5 right-5 flex flex-col items-end gap-2">
+      {/* Top-Right Floating Cluster: Mic + Audio Sheet + Freeze CTA */}
+      <div
+        ref={topRightClusterRef}
+        className="pointer-events-auto absolute top-5 right-5 flex flex-col items-end gap-2.5"
+      >
         <div className="liquid-glass flex items-center gap-1.5 rounded-full p-1.5">
           <button
             type="button"
-            onClick={() => setAudioMode("mic")}
+            onClick={() => void getAudioEngine().toggleMic()}
             aria-pressed={audioMode === "mic"}
-            title="Microphone FFT input (Phase 2)"
+            title="Toggle live microphone FFT input (feedback-safe)"
             className={`relative z-10 flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium tracking-[0.01em] transition-all duration-200 ${
               audioMode === "mic"
-                ? "border-sky-200/40 bg-white/[0.16] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35)]"
+                ? "border-sky-200/45 bg-sky-200/[0.14] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.38)]"
                 : "border-white/[0.08] bg-white/[0.04] text-white/78 hover:border-white/[0.18] hover:bg-white/[0.10] hover:text-white"
             }`}
           >
-            <Mic className="h-3.5 w-3.5" strokeWidth={1.75} />
+            {audioMode === "mic" ? (
+              <span
+                className="aether-pulse-dot h-1.5 w-1.5 rounded-full bg-sky-300"
+                style={{ boxShadow: "0 0 8px rgba(125, 211, 252, 0.9)" }}
+              />
+            ) : (
+              <Mic className="h-3.5 w-3.5" strokeWidth={1.75} />
+            )}
             <span>Mic</span>
           </button>
 
           <button
             type="button"
-            onClick={() => setAudioMode("file")}
-            aria-pressed={audioMode === "file"}
-            title="Audio track FFT input (Phase 2)"
+            onClick={toggleAudioSheet}
+            aria-expanded={audioSheetOpen}
+            title="Open Audio controls (Drone / File / Mic)"
             className={`relative z-10 flex h-8 cursor-pointer items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium tracking-[0.01em] transition-all duration-200 ${
-              audioMode === "file"
-                ? "border-sky-200/40 bg-white/[0.16] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35)]"
+              audioButtonActive
+                ? "border-sky-200/40 bg-white/[0.15] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35)]"
                 : "border-white/[0.08] bg-white/[0.04] text-white/78 hover:border-white/[0.18] hover:bg-white/[0.10] hover:text-white"
             }`}
           >
-            <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+            {muted ? (
+              <VolumeX className="h-3.5 w-3.5 text-white/62" strokeWidth={1.75} />
+            ) : (
+              <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+            )}
             <span>Audio</span>
+            {(audioMode === "drone" || audioMode === "file") && (
+              <span
+                className="aether-pulse-dot h-1.5 w-1.5 rounded-full bg-sky-300"
+                style={{ boxShadow: "0 0 8px rgba(125, 211, 252, 0.9)" }}
+              />
+            )}
           </button>
 
           <button
@@ -127,21 +249,304 @@ export function AetherHud() {
             onClick={toggleFrozen}
             aria-pressed={frozen}
             className={`liquid-glass-cta relative z-10 ml-0.5 flex h-8 cursor-pointer items-center rounded-full px-4 text-[12px] font-medium tracking-[0.01em] ${
-              frozen
-                ? "liquid-glass-cta-frozen text-sky-50"
-                : "text-white/95"
+              frozen ? "liquid-glass-cta-frozen text-sky-50" : "text-white/95"
             }`}
           >
             {frozen ? "Unfreeze" : "Freeze Sculpture"}
           </button>
         </div>
 
-        {/* Whisper-subtle Phase 2 indicator when Mic or Audio is armed */}
-        {audioMode !== "idle" && (
-          <div className="liquid-glass rounded-full px-3 py-1 text-[10px] font-medium tracking-[0.08em] text-sky-100/80 uppercase">
-            <span className="relative z-10">
-              {audioMode === "mic" ? "Mic FFT · Phase 2" : "Audio FFT · Phase 2"}
-            </span>
+        {/* Calm micro-toast for permissions or unsupported file notices */}
+        {audioToast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="liquid-glass flex items-center gap-2 rounded-full px-3.5 py-1.5 text-[11px] font-medium text-sky-100/90"
+          >
+            <span className="relative z-10">{audioToast}</span>
+            <button
+              type="button"
+              onClick={() => setAudioToast(null)}
+              aria-label="Dismiss notification"
+              className="relative z-10 cursor-pointer text-white/50 transition hover:text-white"
+            >
+              <X className="h-3 w-3" strokeWidth={2} />
+            </button>
+          </div>
+        )}
+
+        {/* Floating Liquid Glass Audio Sheet */}
+        {audioSheetOpen && (
+          <div
+            role="dialog"
+            aria-label="Audio reactivity controls"
+            className="liquid-glass w-[296px] rounded-2xl p-3.5"
+          >
+            {/* Segmented Source Tabs */}
+            <div className="relative z-10 mb-3.5 grid grid-cols-3 rounded-full border border-white/[0.10] bg-white/[0.04] p-0.5">
+              <div
+                aria-hidden="true"
+                className="liquid-glass-lens pointer-events-none absolute inset-y-0.5 left-0.5 w-[calc(33.333%-2px)] rounded-full"
+                style={{
+                  transform: `translateX(${Math.max(0, activeTabIndex) * 100}%)`,
+                }}
+              />
+              {AUDIO_TABS.map((tab) => {
+                const isActive = audioSheetTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setAudioSheetTab(tab.id)}
+                    className={`relative z-10 h-7 cursor-pointer rounded-full text-[11px] font-medium tracking-[0.02em] transition-colors ${
+                      isActive ? "text-white" : "text-white/58 hover:text-white/88"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Tab Body */}
+            <div className="relative z-10 space-y-3">
+              {audioSheetTab === "drone" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => getAudioEngine().toggleDrone()}
+                    aria-pressed={audioMode === "drone"}
+                    className={`flex h-9 w-full cursor-pointer items-center justify-center gap-2 rounded-full border text-[12px] font-medium transition-all ${
+                      audioMode === "drone"
+                        ? "border-sky-200/45 bg-sky-200/[0.16] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.38)]"
+                        : "border-white/[0.16] bg-white/[0.08] text-white/92 hover:bg-white/[0.14]"
+                    }`}
+                  >
+                    <Waves className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>
+                      {audioMode === "drone"
+                        ? "Stop Drone"
+                        : "Start Magnetic Drone"}
+                    </span>
+                  </button>
+
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] text-white/62">Intensity</span>
+                    <div className="flex items-center rounded-full border border-white/[0.10] bg-white/[0.04] p-0.5">
+                      {(["ambient", "surge"] as const).map((level) => {
+                        const active = droneIntensity === level;
+                        return (
+                          <button
+                            key={level}
+                            type="button"
+                            onClick={() => getAudioEngine().setDroneIntensity(level)}
+                            className={`h-6 cursor-pointer rounded-full px-3 text-[10px] font-medium tracking-[0.06em] uppercase transition-colors ${
+                              active
+                                ? "bg-white/[0.18] text-white"
+                                : "text-white/55 hover:text-white/85"
+                            }`}
+                          >
+                            {level}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <p className="text-[10px] leading-relaxed text-white/44">
+                    Move cursor to bend field · 1–4 shifts timbre
+                  </p>
+                </>
+              )}
+
+              {audioSheetTab === "file" && (
+                <>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="flex h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-white/[0.16] bg-white/[0.08] px-3 text-[11px] font-medium text-white/92 transition hover:bg-white/[0.14]"
+                    >
+                      <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>Choose Audio File</span>
+                    </button>
+                    <span className="text-[10px] text-white/42">or drop</span>
+                  </div>
+
+                  {fileState.trackName && (
+                    <div className="space-y-2.5 rounded-xl border border-white/[0.08] bg-white/[0.03] p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-[11px] font-medium text-white/88">
+                          {fileState.trackName}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              getAudioEngine().setFileLoop(!fileState.loop)
+                            }
+                            aria-pressed={fileState.loop}
+                            aria-label="Toggle loop"
+                            className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border transition ${
+                              fileState.loop
+                                ? "border-sky-200/40 bg-sky-200/[0.14] text-sky-100"
+                                : "border-white/[0.08] bg-white/[0.04] text-white/50 hover:text-white/85"
+                            }`}
+                          >
+                            <Repeat className="h-3 w-3" strokeWidth={1.8} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void getAudioEngine().toggleFilePlay()}
+                            aria-label={fileState.isPlaying ? "Pause" : "Play"}
+                            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-white/[0.20] bg-white/[0.14] text-white transition hover:bg-white/[0.22]"
+                          >
+                            {fileState.isPlaying ? (
+                              <Pause className="h-3 w-3" strokeWidth={2} />
+                            ) : (
+                              <Play className="h-3 w-3 translate-x-px" strokeWidth={2} />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <input
+                          type="range"
+                          min={0}
+                          max={fileState.duration > 0 ? fileState.duration : 1}
+                          step={0.1}
+                          value={Math.min(
+                            fileState.currentTime,
+                            fileState.duration > 0 ? fileState.duration : 1,
+                          )}
+                          onChange={(e) =>
+                            getAudioEngine().seekFile(Number(e.target.value))
+                          }
+                          aria-label="Track playback position"
+                          className="liquid-slider w-full"
+                        />
+                        <div className="flex justify-between font-mono text-[9px] tracking-[0.06em] text-white/48 tabular-nums">
+                          <span>{formatTime(fileState.currentTime)}</span>
+                          <span>{formatTime(fileState.duration)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-white/58">Volume</span>
+                      <span className="font-mono text-white/80 tabular-nums">
+                        {Math.round(masterVolume * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={masterVolume}
+                      onChange={(e) =>
+                        getAudioEngine().setMasterVolume(Number(e.target.value))
+                      }
+                      aria-label="Master output volume"
+                      className="liquid-slider w-full"
+                    />
+                  </div>
+                </>
+              )}
+
+              {audioSheetTab === "mic" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void getAudioEngine().toggleMic()}
+                    aria-pressed={audioMode === "mic"}
+                    className={`flex h-9 w-full cursor-pointer items-center justify-center gap-2 rounded-full border text-[12px] font-medium transition-all ${
+                      audioMode === "mic"
+                        ? "border-sky-200/45 bg-sky-200/[0.16] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.38)]"
+                        : "border-white/[0.16] bg-white/[0.08] text-white/92 hover:bg-white/[0.14]"
+                    }`}
+                  >
+                    <Mic className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <span>
+                      {audioMode === "mic"
+                        ? "Stop Microphone"
+                        : "Enable Microphone"}
+                    </span>
+                  </button>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-white/58">Input Sensitivity</span>
+                      <span className="font-mono text-white/80 tabular-nums">
+                        {micSensitivity.toFixed(1)}x
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={3.0}
+                      step={0.1}
+                      value={micSensitivity}
+                      onChange={(e) =>
+                        getAudioEngine().setMicSensitivity(
+                          Number(e.target.value),
+                        )
+                      }
+                      aria-label="Microphone input sensitivity"
+                      className="liquid-slider w-full"
+                    />
+                  </div>
+
+                  <p className="text-[10px] leading-relaxed text-white/44">
+                    Speaker monitor muted · FFT only
+                  </p>
+                </>
+              )}
+            </div>
+
+            {/* Shared Footer: Reactivity Gain + Mute */}
+            <div className="relative z-10 mt-3.5 flex items-center gap-3 border-t border-white/[0.08] pt-3">
+              <div className="flex-1 space-y-1">
+                <div className="flex items-center justify-between text-[10px]">
+                  <span className="text-white/58">Reactivity</span>
+                  <span className="font-mono text-white/82 tabular-nums">
+                    {reactivityGain.toFixed(1)}x
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={2.0}
+                  step={0.05}
+                  value={reactivityGain}
+                  onChange={(e) => setReactivityGain(Number(e.target.value))}
+                  aria-label="Audio reactivity gain"
+                  className="liquid-slider w-full"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => getAudioEngine().toggleMuted()}
+                aria-pressed={muted}
+                aria-label={muted ? "Unmute speakers" : "Mute speakers"}
+                title="Mute / Unmute speakers (M)"
+                className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border transition ${
+                  muted
+                    ? "border-sky-200/40 bg-sky-200/[0.14] text-sky-100"
+                    : "border-white/[0.12] bg-white/[0.05] text-white/75 hover:bg-white/[0.12] hover:text-white"
+                }`}
+              >
+                {muted ? (
+                  <VolumeX className="h-3.5 w-3.5" strokeWidth={1.75} />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -180,7 +585,6 @@ export function AetherHud() {
                   }`}
                 >
                   <span>{preset.label}</span>
-                  {/* Hairline divider between inactive neighbors */}
                   {idx < MATERIAL_ORDER.length - 1 &&
                     !isActive &&
                     idx + 1 !== activeIndex && (
@@ -198,6 +602,8 @@ export function AetherHud() {
         {/* Bare floating telemetry line (zero box/card behind it) */}
         <p className="font-mono text-[10px] tracking-[0.16em] text-white/46 uppercase tabular-nums">
           <span>DIPOLE {telemetry.dipoleTesla.toFixed(2)} T</span>
+          <span className="mx-2 text-white/25">·</span>
+          <span>{peakLabel}</span>
           <span className="mx-2 text-white/25">·</span>
           <span>{telemetry.fps} FPS</span>
           <span className="mx-2 text-white/25">·</span>

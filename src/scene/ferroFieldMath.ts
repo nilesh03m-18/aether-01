@@ -149,13 +149,13 @@ export function evaluateFerroDisplacement(
   const prox = clamp(1 - dMin / C.proxDivisor, 0, 1);
   const baseSpike = 0.52 * Math.pow(prox, 2.8) + 0.48 * Math.pow(prox, 6.2);
 
-  // Subtle harmonic ridge modulation (audio-ready mid/treble hooks)
+  // Subtle harmonic ridge modulation (audio-reactive mid/treble hooks)
   const ridgeFreq = 9.0;
   const ridgeWave =
     Math.sin(nx * ridgeFreq + params.time * 1.1) *
     Math.cos(ny * ridgeFreq - params.time * 0.85) *
     Math.sin(nz * ridgeFreq + params.time * 0.7);
-  const ridgeFactor = 1 + params.mid * 0.8 + params.treble * 1.1;
+  const ridgeFactor = 1 + params.mid * 0.95 + params.treble * 1.15;
   const ridge = Math.pow(Math.abs(ridgeWave), 1.5) * C.ridgeAmp * ridgeFactor;
 
   // Magnetic dipole eruption + secondary counter-pole pull
@@ -168,16 +168,19 @@ export function evaluateFerroDisplacement(
       (C.dipoleBoost * Math.pow(align, 1.6) +
         C.counterPoleBoost * Math.pow(counter, 2.0));
 
-  // Audio-ready core breathing radius
+  // Audio-reactive radial spike boost & core volumetric breathing
+  const audioSpikeBoost = 1 + params.bass * 0.42 + params.pulse * 0.32;
   const coreRadius =
     C.baseRadius +
-    params.bass * 0.08 +
-    params.pulse * 0.05 +
+    params.bass * 0.085 +
+    params.pulse * 0.055 +
     0.012 * Math.sin(params.time * 1.4);
 
   // Soft ceiling ensures spikes never clip the inner containment ring
   const displacedRadius = Math.min(
-    coreRadius + (baseSpike * C.spikeHeight + ridge * (0.35 + baseSpike)) * dipoleFactor,
+    coreRadius +
+      (baseSpike * C.spikeHeight * audioSpikeBoost + ridge * (0.35 + baseSpike)) *
+        dipoleFactor,
     C.maxSafeRadius,
   );
 
@@ -213,7 +216,7 @@ export function evaluateFerroDisplacement(
   return {
     position: [px * clampedScale, py * clampedScale, pz * clampedScale],
     radius: finalRadius * clampedScale,
-    spikeHeight: clamp(baseSpike * dipoleFactor, 0, 1.5),
+    spikeHeight: clamp(baseSpike * audioSpikeBoost * dipoleFactor, 0, 1.5),
     valleyFactor: clamp(1 - prox, 0, 1),
     dipoleAlign: align,
   };
@@ -347,4 +350,26 @@ export function stepDipoleSpring(
   state.dipoleTesla = 0.38 + state.strength * 0.86 + velBoost;
 
   return state;
+}
+
+/**
+ * Captures a deterministic, deep-cloned `FerroFieldParams` snapshot combining
+ * sculpture time, magnetic dipole state, and frozen audio FFT levels for
+ * Phase 3 CPU `.glb` geometry baking.
+ */
+export function captureFrozenFieldParams(
+  time: number,
+  dipoleState: DipoleSpringState,
+  audio: { bass: number; mid: number; treble: number; pulse: number },
+): FerroFieldParams {
+  return {
+    time,
+    dipoleDir: [dipoleState.dir[0], dipoleState.dir[1], dipoleState.dir[2]],
+    dipoleVel: [dipoleState.vel[0], dipoleState.vel[1], dipoleState.vel[2]],
+    dipoleStrength: dipoleState.strength,
+    bass: audio.bass,
+    mid: audio.mid,
+    treble: audio.treble,
+    pulse: audio.pulse,
+  };
 }

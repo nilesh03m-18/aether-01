@@ -40,6 +40,7 @@ export interface FerroUniforms {
   uMid: THREE.UniformNode<"float", number>;
   uTreble: THREE.UniformNode<"float", number>;
   uPulse: THREE.UniformNode<"float", number>;
+  uAudioEnergy: THREE.UniformNode<"float", number>;
 }
 
 export interface FerroFieldGraph {
@@ -83,6 +84,7 @@ export function createFerroFieldGraph(): FerroFieldGraph {
   const uMid = uniform(0.0);
   const uTreble = uniform(0.0);
   const uPulse = uniform(0.0);
+  const uAudioEnergy = uniform(0.0);
 
   // Vertex-to-fragment varyings for razor-sharp PBR shading and effects
   const vFerroNormal = varyingProperty("vec3", "vFerroNormal");
@@ -157,14 +159,14 @@ export function createFerroFieldGraph(): FerroFieldGraph {
         .mul(pow(prox, 2.8))
         .add(float(0.48).mul(pow(prox, 6.2)));
 
-      // Subtle harmonic ridge modulation (audio-ready mid/treble hooks)
+      // Subtle harmonic ridge modulation (audio-reactive mid/treble hooks)
       const ridgeFreq = float(9.0);
       const ridgeWave = sin(dirIn.x.mul(ridgeFreq).add(tIn.mul(1.1)))
         .mul(cos(dirIn.y.mul(ridgeFreq).sub(tIn.mul(0.85))))
         .mul(sin(dirIn.z.mul(ridgeFreq).add(tIn.mul(0.7))));
       const ridgeFactor = float(1.0)
-        .add(uMid.mul(0.8))
-        .add(uTreble.mul(1.1));
+        .add(uMid.mul(0.95))
+        .add(uTreble.mul(1.15));
       const ridge = pow(abs(ridgeWave), 1.5).mul(C.ridgeAmp).mul(ridgeFactor);
 
       // Magnetic dipole eruption + secondary counter-pole pull
@@ -179,15 +181,20 @@ export function createFerroFieldGraph(): FerroFieldGraph {
         ),
       );
 
+      // Audio-reactive radial spike boost & core volumetric breathing
+      const audioSpikeBoost = float(1.0)
+        .add(uBass.mul(0.42))
+        .add(uPulse.mul(0.32));
       const coreRadius = float(C.baseRadius)
-        .add(uBass.mul(0.08))
-        .add(uPulse.mul(0.05))
+        .add(uBass.mul(0.085))
+        .add(uPulse.mul(0.055))
         .add(sin(tIn.mul(1.4)).mul(0.012));
 
       const displacedRadius = min(
         coreRadius.add(
           baseSpike
             .mul(C.spikeHeight)
+            .mul(audioSpikeBoost)
             .add(ridge.mul(baseSpike.add(0.35)))
             .mul(dipoleFactor),
         ),
@@ -265,8 +272,11 @@ export function createFerroFieldGraph(): FerroFieldGraph {
             .add(float(C.counterPoleBoost).mul(pow(counter, 2.0))),
         ),
       );
+      const audioSpikeBoost = float(1.0)
+        .add(uBass.mul(0.42))
+        .add(uPulse.mul(0.32));
       return vec3(
-        clamp(baseSpike.mul(dipoleFactor), 0.0, 1.5),
+        clamp(baseSpike.mul(audioSpikeBoost).mul(dipoleFactor), 0.0, 1.5),
         clamp(float(1.0).sub(prox), 0.0, 1.0),
         align,
       );
@@ -320,6 +330,7 @@ export function createFerroFieldGraph(): FerroFieldGraph {
       uMid,
       uTreble,
       uPulse,
+      uAudioEnergy,
     },
     positionNode: positionNodeFn() as unknown as THREE.Node,
     vFerroNormal,

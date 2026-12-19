@@ -8,8 +8,17 @@ describe("useAetherStore", () => {
       frozen: false,
       backend: "initializing",
       audioMode: "idle",
+      audioSheetOpen: false,
+      audioSheetTab: "drone",
+      muted: false,
+      masterVolume: 0.78,
+      reactivityGain: 1.0,
+      micSensitivity: 1.2,
+      droneIntensity: "ambient",
+      audioToast: null,
+      frozenAudioSnapshot: null,
       helpOpen: false,
-      telemetry: { dipoleTesla: 0.42, fps: 60, dpr: 2.0 },
+      telemetry: { dipoleTesla: 0.42, peakHz: 0, fps: 60, dpr: 2.0 },
       cameraResetToken: 0,
     });
   });
@@ -25,14 +34,13 @@ describe("useAetherStore", () => {
     expect(useAetherStore.getState().frozen).toBe(false);
   });
 
-  it("tracks backend detection, audio mode toggling, and help sheet", () => {
+  it("tracks backend detection, audio mode switching, and help sheet", () => {
     useAetherStore.getState().setBackend("webgpu");
     expect(useAetherStore.getState().backend).toBe("webgpu");
 
     useAetherStore.getState().setAudioMode("mic");
     expect(useAetherStore.getState().audioMode).toBe("mic");
-    // Clicking active audio mode toggles back to idle
-    useAetherStore.getState().setAudioMode("mic");
+    useAetherStore.getState().setAudioMode("idle");
     expect(useAetherStore.getState().audioMode).toBe("idle");
 
     useAetherStore.getState().toggleHelp();
@@ -44,11 +52,13 @@ describe("useAetherStore", () => {
   it("updates telemetry and increments camera reset token", () => {
     useAetherStore.getState().setTelemetry({
       dipoleTesla: 1.12,
+      peakHz: 142,
       fps: 120,
       dpr: 1.5,
     });
     expect(useAetherStore.getState().telemetry).toEqual({
       dipoleTesla: 1.12,
+      peakHz: 142,
       fps: 120,
       dpr: 1.5,
     });
