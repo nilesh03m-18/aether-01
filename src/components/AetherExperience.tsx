@@ -4,12 +4,19 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Upload } from "lucide-react";
 import { AetherAudioEngine } from "@/audio/audioEngine";
 import { AetherHud } from "@/components/AetherHud";
+import {
+  PRESET_QUERY_PARAM,
+  buildPresetShareUrl,
+  decodeSculpturePreset,
+} from "@/lib/presetCodec";
+import type { AetherEngine } from "@/scene/AetherEngine";
 import { MATERIAL_ORDER } from "@/scene/materialPresets";
 import { useAetherStore } from "@/store/useAetherStore";
 
 export function AetherExperience() {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const audioEngineRef = useRef<AetherAudioEngine | null>(null);
+  const engineRef = useRef<AetherEngine | null>(null);
   const dragDepthRef = useRef(0);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
 
@@ -20,21 +27,42 @@ export function AetherExperience() {
     return audioEngineRef.current;
   }, []);
 
+  const getSceneEngine = useCallback((): AetherEngine | null => {
+    return engineRef.current;
+  }, []);
+
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
 
     const audioEngine = getAudioEngine();
     let cancelled = false;
-    let instance: { dispose: () => void } | null = null;
+    let instance: AetherEngine | null = null;
 
     // Dynamically import vanilla three/webgpu engine strictly on the client
     void import("@/scene/AetherEngine").then(async ({ AetherEngine }) => {
       if (cancelled) return;
       const engine = new AetherEngine(container, audioEngine);
       instance = engine;
+      engineRef.current = engine;
       try {
         await engine.init();
+        if (cancelled) return;
+
+        // Hydrate deterministic URL preset (?s=v1_...) when present
+        const presetToken = new URLSearchParams(window.location.search).get(
+          PRESET_QUERY_PARAM,
+        );
+        if (presetToken !== null) {
+          const decoded = decodeSculpturePreset(presetToken);
+          if (decoded.ok) {
+            engine.applySculptureSnapshot(decoded.snapshot, {
+              instantMaterial: true,
+            });
+          } else {
+            useAetherStore.getState().setAudioToast("INVALID PRESET LINK");
+          }
+        }
       } catch (err) {
         if (!cancelled) {
           console.error("AETHER // 01 renderer initialization failed:", err);
@@ -46,6 +74,7 @@ export function AetherExperience() {
       cancelled = true;
       instance?.dispose();
       instance = null;
+      engineRef.current = null;
       audioEngineRef.current?.dispose();
       audioEngineRef.current = null;
     };
@@ -101,12 +130,42 @@ export function AetherExperience() {
         return;
       }
 
+      if (event.key === "e" || event.key === "E") {
+        store.toggleExportSheet();
+        return;
+      }
+
+      if (event.key === "s" || event.key === "S") {
+        const engine = engineRef.current;
+        if (!engine) return;
+        const snapshot = engine.getSculptureSnapshot();
+        const baseUrl = `${window.location.origin}${window.location.pathname}`;
+        const shareUrl = buildPresetShareUrl(baseUrl, snapshot);
+        try {
+          window.history.replaceState(null, "", shareUrl);
+        } catch {
+          // Ignore restricted history state contexts
+        }
+        if (navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(shareUrl).then(
+            () => store.setAudioToast("SCULPTURE LINK COPIED"),
+            () => store.setAudioToast("SCULPTURE LINK COPIED"),
+          );
+        } else {
+          store.setAudioToast("SCULPTURE LINK COPIED");
+        }
+        return;
+      }
+
       if (event.key === "?") {
         store.toggleHelp();
         return;
       }
 
       if (event.key === "Escape") {
+        if (store.exportSheetOpen) {
+          store.setExportSheetOpen(false);
+        }
         if (store.audioSheetOpen) {
           store.setAudioSheetOpen(false);
         }
@@ -199,7 +258,10 @@ export function AetherExperience() {
         </div>
       )}
 
-      <AetherHud getAudioEngine={getAudioEngine} />
+      <AetherHud
+        getAudioEngine={getAudioEngine}
+        getSceneEngine={getSceneEngine}
+      />
     </main>
   );
 }

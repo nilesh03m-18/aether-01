@@ -4,7 +4,9 @@ import {
   clampMicSensitivity,
   clampReactivityGain,
 } from "@/audio/fftMath";
+import type { GlbExportScope } from "@/scene/glbExporter";
 import type { MaterialId } from "@/scene/materialPresets";
+import type { WallpaperStyle } from "@/scene/wallpaperExporter";
 
 export type RenderBackend = "initializing" | "webgpu" | "webgl2";
 export type AudioMode = "idle" | "drone" | "file" | "mic";
@@ -50,6 +52,11 @@ export interface AetherState {
   fileState: FilePlayerUiState;
   audioToast: string | null;
   frozenAudioSnapshot: FrozenAudioSnapshot | null;
+  exportSheetOpen: boolean;
+  glbScope: GlbExportScope;
+  wallpaperStyle: WallpaperStyle;
+  isExportingGlb: boolean;
+  isExportingWallpaper: boolean;
   helpOpen: boolean;
   telemetry: TelemetrySnapshot;
   cameraResetToken: number;
@@ -71,6 +78,12 @@ export interface AetherState {
   setFileState: (partial: Partial<FilePlayerUiState>) => void;
   setAudioToast: (message: string | null) => void;
   setFrozenAudioSnapshot: (snapshot: FrozenAudioSnapshot | null) => void;
+  setExportSheetOpen: (open: boolean) => void;
+  toggleExportSheet: () => void;
+  setGlbScope: (scope: GlbExportScope) => void;
+  setWallpaperStyle: (style: WallpaperStyle) => void;
+  setIsExportingGlb: (exporting: boolean) => void;
+  setIsExportingWallpaper: (exporting: boolean) => void;
   toggleHelp: () => void;
   setHelpOpen: (open: boolean) => void;
   setTelemetry: (telemetry: TelemetrySnapshot) => void;
@@ -100,6 +113,11 @@ export const useAetherStore = create<AetherState>((set) => ({
   fileState: { ...INITIAL_FILE_STATE },
   audioToast: null,
   frozenAudioSnapshot: null,
+  exportSheetOpen: false,
+  glbScope: "core",
+  wallpaperStyle: "clean",
+  isExportingGlb: false,
+  isExportingWallpaper: false,
   helpOpen: false,
   telemetry: {
     dipoleTesla: 0.42,
@@ -114,9 +132,19 @@ export const useAetherStore = create<AetherState>((set) => ({
   setFrozen: (frozen) => set({ frozen }),
   setBackend: (backend) => set({ backend }),
   setAudioMode: (audioMode) => set({ audioMode }),
-  setAudioSheetOpen: (audioSheetOpen) => set({ audioSheetOpen }),
+  setAudioSheetOpen: (audioSheetOpen) =>
+    set(
+      audioSheetOpen
+        ? { audioSheetOpen: true, exportSheetOpen: false }
+        : { audioSheetOpen: false },
+    ),
   toggleAudioSheet: () =>
-    set((state) => ({ audioSheetOpen: !state.audioSheetOpen })),
+    set((state) => {
+      const next = !state.audioSheetOpen;
+      return next
+        ? { audioSheetOpen: true, exportSheetOpen: false }
+        : { audioSheetOpen: false };
+    }),
   setAudioSheetTab: (audioSheetTab) => set({ audioSheetTab }),
   setMuted: (muted) => set({ muted }),
   toggleMuted: () => set((state) => ({ muted: !state.muted })),
@@ -131,6 +159,23 @@ export const useAetherStore = create<AetherState>((set) => ({
     set((state) => ({ fileState: { ...state.fileState, ...partial } })),
   setAudioToast: (audioToast) => set({ audioToast }),
   setFrozenAudioSnapshot: (frozenAudioSnapshot) => set({ frozenAudioSnapshot }),
+  setExportSheetOpen: (exportSheetOpen) =>
+    set(
+      exportSheetOpen
+        ? { exportSheetOpen: true, audioSheetOpen: false }
+        : { exportSheetOpen: false },
+    ),
+  toggleExportSheet: () =>
+    set((state) => {
+      const next = !state.exportSheetOpen;
+      return next
+        ? { exportSheetOpen: true, audioSheetOpen: false }
+        : { exportSheetOpen: false };
+    }),
+  setGlbScope: (glbScope) => set({ glbScope }),
+  setWallpaperStyle: (wallpaperStyle) => set({ wallpaperStyle }),
+  setIsExportingGlb: (isExportingGlb) => set({ isExportingGlb }),
+  setIsExportingWallpaper: (isExportingWallpaper) => set({ isExportingWallpaper }),
   toggleHelp: () => set((state) => ({ helpOpen: !state.helpOpen })),
   setHelpOpen: (helpOpen) => set({ helpOpen }),
   setTelemetry: (telemetry) => set({ telemetry }),

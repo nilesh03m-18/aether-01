@@ -26,18 +26,38 @@ import {
   type MaterialParams,
 } from "./materialPresets";
 import {
+  DEFAULT_CAMERA_POS,
+  DEFAULT_CAMERA_TARGET,
+  computeDipoleTesla,
+  sanitizeSculptureSnapshot,
+  type SculptureSnapshot,
+} from "./sculptureSnapshot";
+import {
   createStudioEnvironment,
   type StudioEnvironment,
 } from "./studioEnvironment";
+import {
+  DEFAULT_WALLPAPER_HEIGHT,
+  DEFAULT_WALLPAPER_WIDTH,
+  resolveWallpaperDimensions,
+  type CapturedFrameResult,
+} from "./wallpaperExporter";
 
-const HERO_CAMERA_POS: readonly [number, number, number] = [0, 3.05, 4.45];
-const HERO_CAMERA_TARGET: readonly [number, number, number] = [0, 0, 0];
 const WARMUP_GRACE_MS = 5000;
 const TELEMETRY_INTERVAL_MS = 84;
 const ADAPTIVE_CHECK_INTERVAL_MS = 1200;
 
 interface BackendShape {
   isWebGPUBackend?: boolean;
+  device?: {
+    limits?: {
+      maxTextureDimension2D?: number;
+    };
+  };
+  gl?: {
+    MAX_TEXTURE_SIZE?: number;
+    getParameter?: (pname: number) => unknown;
+  };
 }
 
 /**
@@ -93,8 +113,9 @@ export class AetherEngine {
 
   // Pre-allocated camera reset lerp targets
   private cameraResetActive = false;
-  private readonly resetCamGoal = new THREE.Vector3(...HERO_CAMERA_POS);
-  private readonly resetTargetGoal = new THREE.Vector3(...HERO_CAMERA_TARGET);
+  private readonly resetCamGoal = new THREE.Vector3(...DEFAULT_CAMERA_POS);
+  private readonly resetTargetGoal = new THREE.Vector3(...DEFAULT_CAMERA_TARGET);
+  private applyingSnapshot = false;
 
   // Pre-allocated magnetic dipole pointer raycasting state (ZERO GC in loop)
   private readonly dipoleState = createInitialDipoleState();
@@ -170,7 +191,7 @@ export class AetherEngine {
     this.scene = scene;
 
     const camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 60);
-    camera.position.set(...HERO_CAMERA_POS);
+    camera.position.set(...DEFAULT_CAMERA_POS);
     this.camera = camera;
 
     // Damped OrbitControls keeping the camera safely outside the ferrofluid ring
@@ -182,7 +203,7 @@ export class AetherEngine {
     controls.maxDistance = 9.5;
     controls.maxPolarAngle = Math.PI * 0.85;
     controls.minPolarAngle = 0.08;
-    controls.target.set(...HERO_CAMERA_TARGET);
+    controls.target.set(...DEFAULT_CAMERA_TARGET);
     controls.update();
     this.controls = controls;
 
@@ -266,8 +287,279 @@ export class AetherEngine {
     this.resizeObserver = resizeObserver;
   }
 
+  public getSculptureSnapshot(): SculptureSnapshot {
+    const storeState = useAetherStore.getState();
+    const audioSource = this.frozen ? this.frozenAudio : this.liveAudio;
+    const camera = this.camera;
+    const controls = this.controls;
+    const ring = this.ring;
+
+    return {
+      material: this.activeMaterial,
+      frozen: this.frozen,
+      time: this.frozen ? this.freezeTimestamp : this.elapsed,
+      dipoleDir: [
+        this.dipoleState.dir[0],
+        this.dipoleState.dir[1],
+        this.dipoleState.dir[2],
+      ],
+      dipoleStrength: this.dipoleState.strength,
+      dipoleVel: [
+        this.dipoleState.vel[0],
+        this.dipoleState.vel[1],
+        this.dipoleState.vel[2],
+      ],
+      audio: {
+        bass: audioSource.bass,
+        mid: audioSource.mid,
+        treble: audioSource.treble,
+        pulse: audioSource.pulse,
+        audioEnergy: audioSource.energy,
+        peakHz: audioSource.peakHz,
+      },
+      ringAngles: ring ? ring.getAngles() : { outer: 0, inner: 0 },
+      cameraPose: {
+        position: camera
+          ? [camera.position.x, camera.position.y, camera.position.z]
+          : [DEFAULT_CAMERA_POS[0], DEFAULT_CAMERA_POS[1], DEFAULT_CAMERA_POS[2]],
+        target: controls
+          ? [controls.target.x, controls.target.y, controls.target.z]
+          : [
+              DEFAULT_CAMERA_TARGET[0],
+              DEFAULT_CAMERA_TARGET[1],
+              DEFAULT_CAMERA_TARGET[2],
+            ],
+      },
+      reactivityGain: storeState.reactivityGain,
+    };
+  }
+
+  public getRingInnerTilt(): { x: number; z: number } {
+    return this.ring ? this.ring.getInnerTilt() : { x: 0, z: 0 };
+  }
+
+  public applySculptureSnapshot(
+    snapshot: SculptureSnapshot,
+    options?: { instantMaterial?: boolean },
+  ): void {
+    const s = sanitizeSculptureSnapshot(snapshot);
+    const instantMaterial = options?.instantMaterial ?? false;
+
+    if (instantMaterial) {
+      this.activeMaterial = s.material;
+      const preset = MATERIAL_PRESETS[s.material];
+      this.currentMatParams = cloneMaterialParams(preset);
+      this.fromMatParams = cloneMaterialParams(preset);
+      this.toMatParams = cloneMaterialParams(preset);
+      this.isMorphing = false;
+      this.ferroMat?.applyParams(this.currentMatParams);
+    } else if (s.material !== this.activeMaterial) {
+      this.beginMaterialMorph(s.material);
+    }
+
+    this.frozen = s.frozen;
+    this.elapsed = s.time;
+    this.freezeTimestamp = s.frozen ? s.time : 0;
+
+    this.dipoleState.dir[0] = s.dipoleDir[0];
+    this.dipoleState.dir[1] = s.dipoleDir[1];
+    this.dipoleState.dir[2] = s.dipoleDir[2];
+    this.dipoleState.vel[0] = s.dipoleVel[0];
+    this.dipoleState.vel[1] = s.dipoleVel[1];
+    this.dipoleState.vel[2] = s.dipoleVel[2];
+    this.dipoleState.strength = s.dipoleStrength;
+    this.dipoleState.dipoleTesla = computeDipoleTesla(
+      s.dipoleStrength,
+      s.dipoleVel,
+    );
+
+    this.targetDipoleDir[0] = s.dipoleDir[0];
+    this.targetDipoleDir[1] = s.dipoleDir[1];
+    this.targetDipoleDir[2] = s.dipoleDir[2];
+    this.targetDipoleStrength = s.dipoleStrength;
+    this.pointerActive = false;
+
+    const audioTarget = s.frozen ? this.frozenAudio : this.liveAudio;
+    audioTarget.bass = s.audio.bass;
+    audioTarget.mid = s.audio.mid;
+    audioTarget.treble = s.audio.treble;
+    audioTarget.pulse = s.audio.pulse;
+    audioTarget.energy = s.audio.audioEnergy;
+    audioTarget.peakHz = s.audio.peakHz;
+
+    if (this.ferroUniforms) {
+      this.ferroUniforms.uFrozen.value = s.frozen ? 1.0 : 0.0;
+      this.ferroUniforms.uFreezeTime.value = s.time;
+      this.ferroUniforms.uTime.value = s.time;
+      this.ferroUniforms.uDipoleDir.value.set(
+        s.dipoleDir[0],
+        s.dipoleDir[1],
+        s.dipoleDir[2],
+      );
+      this.ferroUniforms.uDipoleVel.value.set(
+        s.dipoleVel[0],
+        s.dipoleVel[1],
+        s.dipoleVel[2],
+      );
+      this.ferroUniforms.uDipoleStrength.value = s.dipoleStrength;
+      this.ferroUniforms.uBass.value = s.audio.bass;
+      this.ferroUniforms.uMid.value = s.audio.mid;
+      this.ferroUniforms.uTreble.value = s.audio.treble;
+      this.ferroUniforms.uPulse.value = s.audio.pulse;
+      this.ferroUniforms.uAudioEnergy.value = s.audio.audioEnergy;
+    }
+
+    this.ring?.setAngles(s.ringAngles, s.frozen);
+
+    this.cameraResetActive = false;
+    if (this.camera && this.controls) {
+      this.camera.position.set(
+        s.cameraPose.position[0],
+        s.cameraPose.position[1],
+        s.cameraPose.position[2],
+      );
+      this.controls.target.set(
+        s.cameraPose.target[0],
+        s.cameraPose.target[1],
+        s.cameraPose.target[2],
+      );
+      this.controls.update();
+    }
+
+    this.applyingSnapshot = true;
+    try {
+      const store = useAetherStore.getState();
+      store.setMaterial(s.material);
+      store.setFrozen(s.frozen);
+      store.setReactivityGain(s.reactivityGain);
+      store.setFrozenAudioSnapshot(
+        s.frozen
+          ? {
+              time: s.time,
+              bass: s.audio.bass,
+              mid: s.audio.mid,
+              treble: s.audio.treble,
+              pulse: s.audio.pulse,
+              energy: s.audio.audioEnergy,
+            }
+          : null,
+      );
+      store.setTelemetry({
+        dipoleTesla: this.dipoleState.dipoleTesla,
+        peakHz: Math.round(s.audio.peakHz),
+        fps: Math.max(1, Math.round(this.smoothedFps)),
+        dpr: this.currentDpr,
+      });
+    } finally {
+      this.applyingSnapshot = false;
+    }
+  }
+
+  public async captureHighResFrame(options?: {
+    width?: number;
+    height?: number;
+  }): Promise<CapturedFrameResult> {
+    const renderer = this.renderer;
+    const pipeline = this.pipeline;
+    const camera = this.camera;
+    if (!renderer || !pipeline || !camera || this.disposed) {
+      throw new Error("AETHER // 01 renderer is not ready for capture.");
+    }
+
+    const backend = renderer.backend as BackendShape | undefined;
+    let maxTexSize = 4096;
+    const webgpuLimit = backend?.device?.limits?.maxTextureDimension2D;
+    if (
+      typeof webgpuLimit === "number" &&
+      Number.isFinite(webgpuLimit) &&
+      webgpuLimit > 0
+    ) {
+      maxTexSize = webgpuLimit;
+    } else if (
+      backend?.gl?.getParameter &&
+      typeof backend.gl.MAX_TEXTURE_SIZE === "number"
+    ) {
+      const glLimit = backend.gl.getParameter(backend.gl.MAX_TEXTURE_SIZE);
+      if (
+        typeof glLimit === "number" &&
+        Number.isFinite(glLimit) &&
+        glLimit > 0
+      ) {
+        maxTexSize = glLimit;
+      }
+    }
+
+    const primaryDims = resolveWallpaperDimensions(
+      options?.width ?? DEFAULT_WALLPAPER_WIDTH,
+      options?.height ?? DEFAULT_WALLPAPER_HEIGHT,
+      maxTexSize,
+    );
+
+    const savedW = Math.max(this.container.clientWidth, 1);
+    const savedH = Math.max(this.container.clientHeight, 1);
+    const savedDpr = this.currentDpr;
+    const savedAspect = camera.aspect;
+
+    const renderAndBlit = (w: number, h: number): HTMLCanvasElement => {
+      renderer.setPixelRatio(1);
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      pipeline.render();
+
+      const out = document.createElement("canvas");
+      out.width = w;
+      out.height = h;
+      const ctx = out.getContext("2d");
+      if (!ctx) {
+        throw new Error("Could not acquire 2D context for wallpaper capture.");
+      }
+      // Synchronous blit immediately after render BEFORE any await so the
+      // WebGPU swapchain buffer never clears before capture.
+      ctx.drawImage(renderer.domElement, 0, 0, w, h);
+      return out;
+    };
+
+    renderer.setAnimationLoop(null);
+    try {
+      try {
+        const canvas = renderAndBlit(primaryDims.width, primaryDims.height);
+        return {
+          canvas,
+          width: primaryDims.width,
+          height: primaryDims.height,
+          downgraded: primaryDims.downgraded,
+        };
+      } catch (err) {
+        if (primaryDims.width > 2560 || primaryDims.height > 1440) {
+          const fallbackDims = resolveWallpaperDimensions(2560, 1440, maxTexSize);
+          const canvas = renderAndBlit(fallbackDims.width, fallbackDims.height);
+          return {
+            canvas,
+            width: fallbackDims.width,
+            height: fallbackDims.height,
+            downgraded: true,
+          };
+        }
+        throw err;
+      }
+    } finally {
+      if (!this.disposed) {
+        renderer.setPixelRatio(savedDpr);
+        renderer.setSize(savedW, savedH, false);
+        camera.aspect = savedAspect;
+        camera.updateProjectionMatrix();
+        pipeline.render();
+        this.lastFrameMs = performance.now();
+        renderer.setAnimationLoop(this.tick);
+      }
+    }
+  }
+
   private subscribeStore(): void {
     this.unsubscribeStore = useAetherStore.subscribe((state) => {
+      if (this.applyingSnapshot) return;
+
       if (state.activeMaterial !== this.activeMaterial) {
         this.beginMaterialMorph(state.activeMaterial);
       }
@@ -554,9 +846,10 @@ export class AetherEngine {
     // Throttled Zustand telemetry update (~12Hz)
     if (nowMs - this.lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
       this.lastTelemetryMs = nowMs;
+      const peakHz = this.frozen ? this.frozenAudio.peakHz : this.liveAudio.peakHz;
       useAetherStore.getState().setTelemetry({
         dipoleTesla: this.dipoleState.dipoleTesla,
-        peakHz: Math.round(this.liveAudio.peakHz),
+        peakHz: Math.round(peakHz),
         fps: Math.max(1, Math.round(this.smoothedFps)),
         dpr: this.currentDpr,
       });

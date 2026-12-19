@@ -7,7 +7,12 @@ import {
   type CSSProperties,
 } from "react";
 import {
+  Box,
+  Download,
   HelpCircle,
+  Image as ImageIcon,
+  Link2,
+  Loader2,
   Mic,
   Pause,
   Play,
@@ -19,10 +24,19 @@ import {
   X,
 } from "lucide-react";
 import type { AetherAudioEngine } from "@/audio/audioEngine";
+import { GALLERY_PRESETS, buildPresetShareUrl } from "@/lib/presetCodec";
+import type { AetherEngine } from "@/scene/AetherEngine";
 import {
   MATERIAL_ORDER,
   MATERIAL_PRESETS,
 } from "@/scene/materialPresets";
+import {
+  DEFAULT_WALLPAPER_HEIGHT,
+  DEFAULT_WALLPAPER_WIDTH,
+  compositeWallpaperCanvas,
+  exportWallpaperCanvasToPng,
+  formatWallpaperFilename,
+} from "@/scene/wallpaperExporter";
 import {
   useAetherStore,
   type AudioSheetTab,
@@ -30,6 +44,7 @@ import {
 
 interface AetherHudProps {
   getAudioEngine: () => AetherAudioEngine;
+  getSceneEngine: () => AetherEngine | null;
 }
 
 const AUDIO_TABS: ReadonlyArray<{ id: AudioSheetTab; label: string }> = [
@@ -47,6 +62,8 @@ const SHORTCUTS: ReadonlyArray<{ action: string; binding: string }> = [
   { action: "Mute Audio", binding: "M" },
   { action: "Drop Audio", binding: "DRAG FILE" },
   { action: "Freeze", binding: "SPACE" },
+  { action: "Export Sheet", binding: "E" },
+  { action: "Copy Share Link", binding: "S" },
   { action: "Reset View", binding: "R / DBL-CLICK" },
 ];
 
@@ -57,7 +74,7 @@ function formatTime(seconds: number): string {
   return `${mins}:${secs.toString().padStart(2, "0")}`;
 }
 
-export function AetherHud({ getAudioEngine }: AetherHudProps) {
+export function AetherHud({ getAudioEngine, getSceneEngine }: AetherHudProps) {
   const activeMaterial = useAetherStore((s) => s.activeMaterial);
   const frozen = useAetherStore((s) => s.frozen);
   const backend = useAetherStore((s) => s.backend);
@@ -71,34 +88,46 @@ export function AetherHud({ getAudioEngine }: AetherHudProps) {
   const droneIntensity = useAetherStore((s) => s.droneIntensity);
   const fileState = useAetherStore((s) => s.fileState);
   const audioToast = useAetherStore((s) => s.audioToast);
+  const exportSheetOpen = useAetherStore((s) => s.exportSheetOpen);
+  const glbScope = useAetherStore((s) => s.glbScope);
+  const wallpaperStyle = useAetherStore((s) => s.wallpaperStyle);
+  const isExportingGlb = useAetherStore((s) => s.isExportingGlb);
+  const isExportingWallpaper = useAetherStore((s) => s.isExportingWallpaper);
   const helpOpen = useAetherStore((s) => s.helpOpen);
   const telemetry = useAetherStore((s) => s.telemetry);
 
   const setMaterial = useAetherStore((s) => s.setMaterial);
-  const toggleFrozen = useAetherStore((s) => s.toggleFrozen);
+  const setFrozen = useAetherStore((s) => s.setFrozen);
   const setAudioSheetOpen = useAetherStore((s) => s.setAudioSheetOpen);
   const toggleAudioSheet = useAetherStore((s) => s.toggleAudioSheet);
   const setAudioSheetTab = useAetherStore((s) => s.setAudioSheetTab);
   const setReactivityGain = useAetherStore((s) => s.setReactivityGain);
   const setAudioToast = useAetherStore((s) => s.setAudioToast);
+  const setExportSheetOpen = useAetherStore((s) => s.setExportSheetOpen);
+  const toggleExportSheet = useAetherStore((s) => s.toggleExportSheet);
+  const setGlbScope = useAetherStore((s) => s.setGlbScope);
+  const setWallpaperStyle = useAetherStore((s) => s.setWallpaperStyle);
+  const setIsExportingGlb = useAetherStore((s) => s.setIsExportingGlb);
+  const setIsExportingWallpaper = useAetherStore((s) => s.setIsExportingWallpaper);
   const toggleHelp = useAetherStore((s) => s.toggleHelp);
   const setHelpOpen = useAetherStore((s) => s.setHelpOpen);
 
   const topRightClusterRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Dismiss Audio Sheet on click outside the top-right cluster
+  // Dismiss Audio / Export Sheet on click outside the top-right cluster
   useEffect(() => {
-    if (!audioSheetOpen) return;
+    if (!audioSheetOpen && !exportSheetOpen) return;
     const onPointerDown = (e: PointerEvent) => {
       const cluster = topRightClusterRef.current;
       if (cluster && !cluster.contains(e.target as Node)) {
-        setAudioSheetOpen(false);
+        if (audioSheetOpen) setAudioSheetOpen(false);
+        if (exportSheetOpen) setExportSheetOpen(false);
       }
     };
     window.addEventListener("pointerdown", onPointerDown);
     return () => window.removeEventListener("pointerdown", onPointerDown);
-  }, [audioSheetOpen, setAudioSheetOpen]);
+  }, [audioSheetOpen, exportSheetOpen, setAudioSheetOpen, setExportSheetOpen]);
 
   // Auto-dismiss calm micro-toast after 4.5s
   useEffect(() => {
@@ -148,6 +177,96 @@ export function AetherHud({ getAudioEngine }: AetherHudProps) {
     e.target.value = "";
     if (!file) return;
     void getAudioEngine().loadAndPlayFile(file);
+  };
+
+  const handleFreezeCtaClick = () => {
+    if (!frozen) {
+      setFrozen(true);
+      setExportSheetOpen(true);
+    } else {
+      toggleExportSheet();
+    }
+  };
+
+  const handleExportGlb = async () => {
+    const engine = getSceneEngine();
+    if (!engine || isExportingGlb) return;
+    setIsExportingGlb(true);
+    try {
+      // Yield one frame so the Baking spinner renders smoothly before CPU work
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => resolve()),
+      );
+      const snapshot = engine.getSculptureSnapshot();
+      const innerTilt = engine.getRingInnerTilt();
+      // Dynamic import keeps three/webgpu strictly client-side lazy
+      const { exportSculptureGlb, downloadGlbResult } = await import(
+        "@/scene/glbExporter"
+      );
+      const result = await exportSculptureGlb(snapshot, {
+        scope: glbScope,
+        innerTilt,
+      });
+      downloadGlbResult(result);
+      const trisK = (result.triangleCount / 1000).toFixed(1);
+      const sizeMb = (result.byteLength / (1024 * 1024)).toFixed(1);
+      setAudioToast(`EXPORTED · ${trisK}K TRIS · ${sizeMb} MB`);
+    } catch (err) {
+      console.error("AETHER // 01 GLB export failed:", err);
+      setAudioToast("GLB EXPORT FAILED");
+    } finally {
+      setIsExportingGlb(false);
+    }
+  };
+
+  const handleExportWallpaper = async () => {
+    const engine = getSceneEngine();
+    if (!engine || isExportingWallpaper) return;
+    setIsExportingWallpaper(true);
+    try {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => resolve()),
+      );
+      const snapshot = engine.getSculptureSnapshot();
+      const captured = await engine.captureHighResFrame({
+        width: DEFAULT_WALLPAPER_WIDTH,
+        height: DEFAULT_WALLPAPER_HEIGHT,
+      });
+      const composited = compositeWallpaperCanvas(
+        captured.canvas,
+        snapshot,
+        wallpaperStyle,
+      );
+      const filename = formatWallpaperFilename(snapshot.material);
+      await exportWallpaperCanvasToPng(composited, filename);
+      setAudioToast(`SAVED · ${captured.width}×${captured.height} PNG`);
+    } catch (err) {
+      console.error("AETHER // 01 wallpaper capture failed:", err);
+      setAudioToast("WALLPAPER CAPTURE FAILED");
+    } finally {
+      setIsExportingWallpaper(false);
+    }
+  };
+
+  const handleCopyShareLink = () => {
+    const engine = getSceneEngine();
+    if (!engine) return;
+    const snapshot = engine.getSculptureSnapshot();
+    const baseUrl = `${window.location.origin}${window.location.pathname}`;
+    const shareUrl = buildPresetShareUrl(baseUrl, snapshot);
+    try {
+      window.history.replaceState(null, "", shareUrl);
+    } catch {
+      // Ignore restricted history state contexts
+    }
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(shareUrl).then(
+        () => setAudioToast("SCULPTURE LINK COPIED"),
+        () => setAudioToast("SCULPTURE LINK COPIED"),
+      );
+    } else {
+      setAudioToast("SCULPTURE LINK COPIED");
+    }
   };
 
   const peakLabel =
@@ -246,13 +365,28 @@ export function AetherHud({ getAudioEngine }: AetherHudProps) {
 
           <button
             type="button"
-            onClick={toggleFrozen}
+            onClick={toggleExportSheet}
+            aria-label="Open export sheet"
+            aria-expanded={exportSheetOpen}
+            title="Export & Share (E)"
+            className={`relative z-10 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border transition-all duration-200 ${
+              exportSheetOpen
+                ? "border-sky-200/45 bg-sky-200/[0.14] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.38)]"
+                : "border-white/[0.08] bg-white/[0.04] text-white/78 hover:border-white/[0.18] hover:bg-white/[0.10] hover:text-white"
+            }`}
+          >
+            <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleFreezeCtaClick}
             aria-pressed={frozen}
             className={`liquid-glass-cta relative z-10 ml-0.5 flex h-8 cursor-pointer items-center rounded-full px-4 text-[12px] font-medium tracking-[0.01em] ${
               frozen ? "liquid-glass-cta-frozen text-sky-50" : "text-white/95"
             }`}
           >
-            {frozen ? "Unfreeze" : "Freeze Sculpture"}
+            {frozen ? "Frozen" : "Freeze Sculpture"}
           </button>
         </div>
 
@@ -546,6 +680,195 @@ export function AetherHud({ getAudioEngine }: AetherHudProps) {
                   <Volume2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                 )}
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Floating Liquid Glass Export & Share Sheet */}
+        {exportSheetOpen && (
+          <div
+            role="dialog"
+            aria-label="Export and share sculpture"
+            className="liquid-glass w-[312px] rounded-2xl p-3.5"
+          >
+            <div className="relative z-10 space-y-3.5">
+              {/* Header */}
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-semibold tracking-[0.16em] text-white/75 uppercase">
+                  Export & Share
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setExportSheetOpen(false)}
+                  aria-label="Close export sheet"
+                  className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-white/[0.12] bg-white/[0.04] text-white/70 transition hover:bg-white/[0.12] hover:text-white"
+                >
+                  <X className="h-3 w-3" strokeWidth={2} />
+                </button>
+              </div>
+
+              {/* .GLB 3D Mesh Row */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-[11px] font-medium text-white/78">
+                    <Box className="h-3.5 w-3.5 text-white/62" strokeWidth={1.75} />
+                    <span>.GLB 3D Mesh</span>
+                  </span>
+                  <div className="flex items-center rounded-full border border-white/[0.10] bg-white/[0.04] p-0.5">
+                    {(
+                      [
+                        { id: "core", label: "Core" },
+                        { id: "core-ring", label: "Core + Ring" },
+                      ] as const
+                    ).map((opt) => {
+                      const active = glbScope === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setGlbScope(opt.id)}
+                          className={`h-5 cursor-pointer rounded-full px-2.5 text-[10px] font-medium tracking-[0.02em] transition-colors ${
+                            active
+                              ? "bg-white/[0.18] text-white"
+                              : "text-white/55 hover:text-white/85"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleExportGlb()}
+                  disabled={isExportingGlb}
+                  className="liquid-glass-cta flex h-8 w-full cursor-pointer items-center justify-center gap-2 rounded-full text-[11px] font-medium tracking-[0.02em] text-white/95 disabled:cursor-wait disabled:opacity-70"
+                >
+                  {isExportingGlb ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.9} />
+                      <span>Baking…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>Export .GLB</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* 4K Wallpaper Row */}
+              <div className="space-y-2 border-t border-white/[0.08] pt-3">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-[11px] font-medium text-white/78">
+                    <ImageIcon className="h-3.5 w-3.5 text-white/62" strokeWidth={1.75} />
+                    <span>4K Wallpaper</span>
+                  </span>
+                  <div className="flex items-center rounded-full border border-white/[0.10] bg-white/[0.04] p-0.5">
+                    {(
+                      [
+                        { id: "clean", label: "Clean 4K" },
+                        { id: "spec-card", label: "Spec Card" },
+                      ] as const
+                    ).map((opt) => {
+                      const active = wallpaperStyle === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setWallpaperStyle(opt.id)}
+                          className={`h-5 cursor-pointer rounded-full px-2.5 text-[10px] font-medium tracking-[0.02em] transition-colors ${
+                            active
+                              ? "bg-white/[0.18] text-white"
+                              : "text-white/55 hover:text-white/85"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleExportWallpaper()}
+                  disabled={isExportingWallpaper}
+                  className="flex h-8 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-white/[0.16] bg-white/[0.08] text-[11px] font-medium tracking-[0.02em] text-white/92 transition hover:bg-white/[0.14] disabled:cursor-wait disabled:opacity-70"
+                >
+                  {isExportingWallpaper ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.9} />
+                      <span>Capturing…</span>
+                    </>
+                  ) : (
+                    <>
+                      <ImageIcon className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span>Export 4K PNG</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* Share Preset Row */}
+              <div className="space-y-2 border-t border-white/[0.08] pt-3">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-[11px] font-medium text-white/78">
+                    <Link2 className="h-3.5 w-3.5 text-white/62" strokeWidth={1.75} />
+                    <span>Share Preset</span>
+                  </span>
+                  <span className="font-mono text-[9px] tracking-[0.08em] text-white/42 uppercase">
+                    ?s=v1
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCopyShareLink}
+                  className="flex h-8 w-full cursor-pointer items-center justify-center gap-2 rounded-full border border-white/[0.16] bg-white/[0.06] text-[11px] font-medium tracking-[0.02em] text-white/90 transition hover:border-sky-200/35 hover:bg-sky-200/[0.10] hover:text-white"
+                >
+                  <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>Copy Sculpture Link</span>
+                </button>
+
+                {/* Compact 4-Preset Quick Strip */}
+                <div className="grid grid-cols-4 gap-1 pt-0.5">
+                  {GALLERY_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      title={preset.title}
+                      onClick={() => {
+                        getSceneEngine()?.applySculptureSnapshot(preset.snapshot, {
+                          instantMaterial: false,
+                        });
+                      }}
+                      className="h-6 cursor-pointer rounded-full border border-white/[0.10] bg-white/[0.04] px-1 text-[10px] font-medium tracking-[0.02em] text-white/68 transition hover:border-sky-200/35 hover:bg-white/[0.12] hover:text-white"
+                    >
+                      {preset.shortLabel}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Bottom Unfreeze Action (shown while frozen) */}
+              {frozen && (
+                <div className="border-t border-white/[0.08] pt-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFrozen(false);
+                      setExportSheetOpen(false);
+                    }}
+                    className="liquid-glass-cta-frozen flex h-8 w-full cursor-pointer items-center justify-between rounded-full px-3.5 text-[11px] font-medium tracking-[0.02em] text-sky-50 transition hover:brightness-110"
+                  >
+                    <span>Unfreeze Sculpture</span>
+                    <span className="font-mono text-[9px] tracking-[0.10em] text-sky-100/70">
+                      SPACE
+                    </span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}

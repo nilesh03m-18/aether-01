@@ -17,6 +17,11 @@ describe("useAetherStore", () => {
       droneIntensity: "ambient",
       audioToast: null,
       frozenAudioSnapshot: null,
+      exportSheetOpen: false,
+      glbScope: "core",
+      wallpaperStyle: "clean",
+      isExportingGlb: false,
+      isExportingWallpaper: false,
       helpOpen: false,
       telemetry: { dipoleTesla: 0.42, peakHz: 0, fps: 60, dpr: 2.0 },
       cameraResetToken: 0,
@@ -66,5 +71,57 @@ describe("useAetherStore", () => {
     useAetherStore.getState().requestCameraReset();
     useAetherStore.getState().requestCameraReset();
     expect(useAetherStore.getState().cameraResetToken).toBe(2);
+  });
+
+  it("enforces mutual exclusion between exportSheetOpen and audioSheetOpen", () => {
+    const store = useAetherStore.getState();
+
+    store.setAudioSheetOpen(true);
+    expect(useAetherStore.getState().audioSheetOpen).toBe(true);
+    expect(useAetherStore.getState().exportSheetOpen).toBe(false);
+
+    // Opening export sheet closes audio sheet
+    store.setExportSheetOpen(true);
+    expect(useAetherStore.getState().exportSheetOpen).toBe(true);
+    expect(useAetherStore.getState().audioSheetOpen).toBe(false);
+
+    // Toggling audio sheet open closes export sheet
+    store.toggleAudioSheet();
+    expect(useAetherStore.getState().audioSheetOpen).toBe(true);
+    expect(useAetherStore.getState().exportSheetOpen).toBe(false);
+
+    // Toggling export sheet open closes audio sheet
+    store.toggleExportSheet();
+    expect(useAetherStore.getState().exportSheetOpen).toBe(true);
+    expect(useAetherStore.getState().audioSheetOpen).toBe(false);
+
+    // Closing export sheet leaves audio sheet closed
+    store.toggleExportSheet();
+    expect(useAetherStore.getState().exportSheetOpen).toBe(false);
+    expect(useAetherStore.getState().audioSheetOpen).toBe(false);
+  });
+
+  it("transitions glbScope, wallpaperStyle, and export progress flags", () => {
+    const store = useAetherStore.getState();
+
+    expect(store.glbScope).toBe("core");
+    store.setGlbScope("core-ring");
+    expect(useAetherStore.getState().glbScope).toBe("core-ring");
+
+    expect(store.wallpaperStyle).toBe("clean");
+    store.setWallpaperStyle("spec-card");
+    expect(useAetherStore.getState().wallpaperStyle).toBe("spec-card");
+
+    expect(store.isExportingGlb).toBe(false);
+    store.setIsExportingGlb(true);
+    expect(useAetherStore.getState().isExportingGlb).toBe(true);
+    store.setIsExportingGlb(false);
+    expect(useAetherStore.getState().isExportingGlb).toBe(false);
+
+    expect(store.isExportingWallpaper).toBe(false);
+    store.setIsExportingWallpaper(true);
+    expect(useAetherStore.getState().isExportingWallpaper).toBe(true);
+    store.setIsExportingWallpaper(false);
+    expect(useAetherStore.getState().isExportingWallpaper).toBe(false);
   });
 });

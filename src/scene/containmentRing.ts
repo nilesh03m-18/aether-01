@@ -1,7 +1,11 @@
 import * as THREE from "three/webgpu";
+import type { RingAngles } from "./sculptureSnapshot";
 
 export interface ContainmentRing {
   group: THREE.Group;
+  getAngles: () => RingAngles;
+  getInnerTilt: () => { x: number; z: number };
+  setAngles: (angles: RingAngles, frozen?: boolean) => void;
   update: (
     dt: number,
     elapsed: number,
@@ -544,13 +548,48 @@ export function createContainmentRing(): ContainmentRing {
   floorMesh.position.y = -1.68;
   group.add(floorMesh);
 
+  const wrapAngle = (rad: number): number => {
+    if (!Number.isFinite(rad)) return 0;
+    return ((((rad + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2)) - Math.PI;
+  };
+
   let spinAngle = 0;
   let tiltPhase = 0;
   let angularVelocity = 0.085;
   let outerDrift = 0;
+  let outerOffset = 0;
+  let lastFrozen = false;
 
   return {
     group,
+    getAngles: () => ({
+      outer: group.rotation.y,
+      inner: spinAngle,
+    }),
+    getInnerTilt: () => ({
+      x: innerGimbalTilt.rotation.x,
+      z: innerGimbalTilt.rotation.z,
+    }),
+    setAngles: (angles, frozen) => {
+      const safeOuter = wrapAngle(angles.outer);
+      const safeInner = wrapAngle(angles.inner);
+      spinAngle = safeInner;
+      innerSpinGroup.rotation.y = -spinAngle;
+
+      if (Math.abs(safeOuter) <= 0.08) {
+        outerOffset = 0;
+        outerDrift = Math.asin(safeOuter / 0.08);
+      } else {
+        outerOffset = safeOuter;
+        outerDrift = 0;
+      }
+      group.rotation.y = safeOuter;
+
+      if (frozen ?? lastFrozen) {
+        angularVelocity = 0;
+        lastFrozen = true;
+      }
+    },
     update: (
       dt,
       _elapsed,
@@ -559,6 +598,7 @@ export function createContainmentRing(): ContainmentRing {
       audioBass = 0,
       audioPulse = 0,
     ) => {
+      lastFrozen = frozen;
       const safeDt = Math.min(Math.max(dt, 0), 0.05);
       const targetVel = frozen
         ? 0
@@ -584,7 +624,7 @@ export function createContainmentRing(): ContainmentRing {
       innerGimbalTilt.rotation.z +=
         (targetTiltZ - innerGimbalTilt.rotation.z) * (1 - Math.exp(-safeDt * 3.0));
 
-      group.rotation.y = Math.sin(outerDrift) * 0.08;
+      group.rotation.y = outerOffset + Math.sin(outerDrift) * 0.08;
 
       // Subtle optical brightness response on the icy platinum-white calibration ticks
       calibrationMarkerMat.emissiveIntensity =
