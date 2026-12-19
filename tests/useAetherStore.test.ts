@@ -22,6 +22,9 @@ describe("useAetherStore", () => {
       wallpaperStyle: "clean",
       isExportingGlb: false,
       isExportingWallpaper: false,
+      qualityMode: "AUTO",
+      qualityTier: "HIGH",
+      rendererError: null,
       helpOpen: false,
       telemetry: { dipoleTesla: 0.42, peakHz: 0, fps: 60, dpr: 2.0 },
       cameraResetToken: 0,
@@ -123,5 +126,28 @@ describe("useAetherStore", () => {
     expect(useAetherStore.getState().isExportingWallpaper).toBe(true);
     store.setIsExportingWallpaper(false);
     expect(useAetherStore.getState().isExportingWallpaper).toBe(false);
+  });
+
+  it("tracks qualityMode, qualityTier, and rendererError recovery state", () => {
+    const store = useAetherStore.getState();
+
+    expect(store.qualityMode).toBe("AUTO");
+    expect(store.qualityTier).toBe("HIGH");
+    expect(store.rendererError).toBeNull();
+
+    store.setQualityMode("ECO");
+    store.setQualityTier("ECO");
+    expect(useAetherStore.getState().qualityMode).toBe("ECO");
+    expect(useAetherStore.getState().qualityTier).toBe("ECO");
+
+    store.setRendererError({
+      reason: "context-lost",
+      title: "Graphics Context Interrupted",
+      message: "Reload to restore.",
+    });
+    expect(useAetherStore.getState().rendererError?.reason).toBe("context-lost");
+
+    store.setRendererError(null);
+    expect(useAetherStore.getState().rendererError).toBeNull();
   });
 });

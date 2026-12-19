@@ -6,12 +6,20 @@ import {
 } from "@/audio/fftMath";
 import type { GlbExportScope } from "@/scene/glbExporter";
 import type { MaterialId } from "@/scene/materialPresets";
+import type { QualityMode, QualityTier } from "@/scene/qualityScaler";
 import type { WallpaperStyle } from "@/scene/wallpaperExporter";
 
 export type RenderBackend = "initializing" | "webgpu" | "webgl2";
 export type AudioMode = "idle" | "drone" | "file" | "mic";
 export type AudioSheetTab = "drone" | "file" | "mic";
 export type DroneIntensity = "ambient" | "surge";
+export type RendererErrorReason = "unsupported" | "context-lost" | "init-failed";
+
+export interface RendererErrorState {
+  reason: RendererErrorReason;
+  title: string;
+  message: string;
+}
 
 export interface TelemetrySnapshot {
   dipoleTesla: number;
@@ -57,6 +65,9 @@ export interface AetherState {
   wallpaperStyle: WallpaperStyle;
   isExportingGlb: boolean;
   isExportingWallpaper: boolean;
+  qualityMode: QualityMode;
+  qualityTier: QualityTier;
+  rendererError: RendererErrorState | null;
   helpOpen: boolean;
   telemetry: TelemetrySnapshot;
   cameraResetToken: number;
@@ -84,6 +95,9 @@ export interface AetherState {
   setWallpaperStyle: (style: WallpaperStyle) => void;
   setIsExportingGlb: (exporting: boolean) => void;
   setIsExportingWallpaper: (exporting: boolean) => void;
+  setQualityMode: (mode: QualityMode) => void;
+  setQualityTier: (tier: QualityTier) => void;
+  setRendererError: (error: RendererErrorState | null) => void;
   toggleHelp: () => void;
   setHelpOpen: (open: boolean) => void;
   setTelemetry: (telemetry: TelemetrySnapshot) => void;
@@ -118,6 +132,9 @@ export const useAetherStore = create<AetherState>((set) => ({
   wallpaperStyle: "clean",
   isExportingGlb: false,
   isExportingWallpaper: false,
+  qualityMode: "AUTO",
+  qualityTier: "HIGH",
+  rendererError: null,
   helpOpen: false,
   telemetry: {
     dipoleTesla: 0.42,
@@ -176,6 +193,9 @@ export const useAetherStore = create<AetherState>((set) => ({
   setWallpaperStyle: (wallpaperStyle) => set({ wallpaperStyle }),
   setIsExportingGlb: (isExportingGlb) => set({ isExportingGlb }),
   setIsExportingWallpaper: (isExportingWallpaper) => set({ isExportingWallpaper }),
+  setQualityMode: (qualityMode) => set({ qualityMode }),
+  setQualityTier: (qualityTier) => set({ qualityTier }),
+  setRendererError: (rendererError) => set({ rendererError }),
   toggleHelp: () => set((state) => ({ helpOpen: !state.helpOpen })),
   setHelpOpen: (helpOpen) => set({ helpOpen }),
   setTelemetry: (telemetry) => set({ telemetry }),

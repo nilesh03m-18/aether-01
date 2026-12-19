@@ -26,6 +26,13 @@ import {
   type MaterialParams,
 } from "./materialPresets";
 import {
+  QualityScaler,
+  detectInitialQualityTier,
+  resolveQualitySettings,
+  type QualityMode,
+  type QualityRenderSettings,
+} from "./qualityScaler";
+import {
   DEFAULT_CAMERA_POS,
   DEFAULT_CAMERA_TARGET,
   computeDipoleTesla,
@@ -43,9 +50,13 @@ import {
   type CapturedFrameResult,
 } from "./wallpaperExporter";
 
-const WARMUP_GRACE_MS = 5000;
 const TELEMETRY_INTERVAL_MS = 84;
-const ADAPTIVE_CHECK_INTERVAL_MS = 1200;
+
+interface BloomNodeHandle {
+  strength: { value: number };
+  radius: { value: number };
+  setResolutionScale?: (scale: number) => unknown;
+}
 
 interface BackendShape {
   isWebGPUBackend?: boolean;
@@ -53,11 +64,48 @@ interface BackendShape {
     limits?: {
       maxTextureDimension2D?: number;
     };
+    lost?: Promise<{
+      message?: string;
+      reason?: string;
+    }>;
   };
   gl?: {
     MAX_TEXTURE_SIZE?: number;
     getParameter?: (pname: number) => unknown;
   };
+}
+
+function getDeviceHints(): {
+  isCoarsePointer: boolean;
+  viewportMinDim: number;
+  hardwareConcurrency?: number;
+  deviceMemory?: number;
+} {
+  const isCoarsePointer =
+    typeof window.matchMedia === "function"
+      ? window.matchMedia("(pointer: coarse)").matches
+      : false;
+  const viewportMinDim = Math.min(window.innerWidth || 0, window.innerHeight || 0);
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  return {
+    isCoarsePointer,
+    viewportMinDim,
+    hardwareConcurrency:
+      typeof nav.hardwareConcurrency === "number"
+        ? nav.hardwareConcurrency
+        : undefined,
+    deviceMemory:
+      typeof nav.deviceMemory === "number" ? nav.deviceMemory : undefined,
+  };
+}
+
+function hasWebGL2Support(): boolean {
+  try {
+    const testCanvas = document.createElement("canvas");
+    return Boolean(testCanvas.getContext("webgl2"));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -72,6 +120,7 @@ export class AetherEngine {
 
   private renderer: THREE.WebGPURenderer | null = null;
   private pipeline: THREE.RenderPipeline | null = null;
+  private bloomPass: BloomNodeHandle | null = null;
   private scene: THREE.Scene | null = null;
   private camera: THREE.PerspectiveCamera | null = null;
   private controls: OrbitControls | null = null;
@@ -87,21 +136,19 @@ export class AetherEngine {
 
   // Animation & timing state
   private lastFrameMs = 0;
-  private startMs = 0;
   private elapsed = 0;
   private frozen = false;
   private freezeTimestamp = 0;
 
-  // Rolling FPS & adaptive DPR (strict 5-second startup warmup grace)
+  // Rolling FPS & sharpness-first adaptive quality scaler (5s warmup grace)
   private frameCounter = 0;
   private fpsSampleAccum = 0;
   private smoothedFps = 60;
-  private currentDpr = 1;
   private nativeDpr = 1;
   private lastTelemetryMs = 0;
-  private lastAdaptiveCheckMs = 0;
-  private lowFpsStreak = 0;
-  private highFpsStreak = 0;
+  private qualityScaler: QualityScaler | null = null;
+  private activeQualityMode: QualityMode;
+  private useBloomPipeline = true;
 
   // Smooth 450ms material morph state (zero-allocation buffers)
   private currentMatParams: MaterialParams;
@@ -137,6 +184,7 @@ export class AetherEngine {
     this.audioEngine = audioEngine;
     const state = useAetherStore.getState();
     this.activeMaterial = state.activeMaterial;
+    this.activeQualityMode = state.qualityMode;
     this.frozen = state.frozen;
     this.lastResetToken = state.cameraResetToken;
 
@@ -146,20 +194,48 @@ export class AetherEngine {
     this.toMatParams = cloneMaterialParams(initialPreset);
   }
 
-  public async init(): Promise<void> {
+  public async init(options?: { forceWebGL?: boolean }): Promise<void> {
     if (this.disposed) return;
+
+    const forceWebGL = options?.forceWebGL === true;
+    const store = useAetherStore.getState();
+    store.setRendererError(null);
+
+    const hasWebGPU =
+      !forceWebGL && typeof navigator !== "undefined" && "gpu" in navigator;
+    if (!hasWebGPU && !hasWebGL2Support()) {
+      store.setRendererError({
+        reason: "unsupported",
+        title: "Graphics Engine Unavailable",
+        message:
+          "AETHER // 01 requires WebGPU or WebGL2 with hardware acceleration enabled.",
+      });
+      return;
+    }
 
     const width = Math.max(this.container.clientWidth, 1);
     const height = Math.max(this.container.clientHeight, 1);
 
     this.nativeDpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.currentDpr = this.nativeDpr;
+    const hints = getDeviceHints();
+    const isSmallMobile = hints.isCoarsePointer && hints.viewportMinDim <= 768;
+    const initialTier = detectInitialQualityTier(hints);
+    const initialSettings = resolveQualitySettings(
+      this.activeQualityMode === "HIGH"
+        ? "HIGH"
+        : this.activeQualityMode === "ECO"
+          ? "ECO"
+          : initialTier,
+      this.nativeDpr,
+      isSmallMobile,
+    );
 
     const renderer = new THREE.WebGPURenderer({
       antialias: true,
       powerPreference: "high-performance",
+      forceWebGL,
     });
-    renderer.setPixelRatio(this.currentDpr);
+    renderer.setPixelRatio(initialSettings.dpr);
     renderer.setSize(width, height, false);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
@@ -169,7 +245,23 @@ export class AetherEngine {
     renderer.domElement.style.outline = "none";
     renderer.domElement.style.touchAction = "none";
 
-    await renderer.init();
+    try {
+      await renderer.init();
+    } catch (err) {
+      renderer.dispose();
+      if (!this.disposed) {
+        const message =
+          err instanceof Error && err.message
+            ? err.message
+            : "Unable to initialize the WebGPU/WebGL2 graphics backend.";
+        useAetherStore.getState().setRendererError({
+          reason: "init-failed",
+          title: "Renderer Initialization Failed",
+          message,
+        });
+      }
+      return;
+    }
 
     // React StrictMode double-mount safety check
     if (this.disposed) {
@@ -184,6 +276,21 @@ export class AetherEngine {
     const backend = renderer.backend as BackendShape | undefined;
     const isWebGPU = backend?.isWebGPUBackend === true;
     useAetherStore.getState().setBackend(isWebGPU ? "webgpu" : "webgl2");
+
+    // Monitor WebGPU device loss cleanly
+    if (backend?.device?.lost) {
+      void backend.device.lost.then((info) => {
+        if (this.disposed) return;
+        this.renderer?.setAnimationLoop(null);
+        useAetherStore.getState().setRendererError({
+          reason: "context-lost",
+          title: "WebGPU Device Lost",
+          message:
+            info?.message ||
+            "The GPU device was reset. Reload to restore the sculpture.",
+        });
+      });
+    }
 
     // Scene & Camera
     const scene = new THREE.Scene();
@@ -251,6 +358,7 @@ export class AetherEngine {
     const scenePassColor = scenePass.getTextureNode("output");
     const emissivePass = scenePass.getTextureNode("emissive");
     const bloomPass = bloom(emissivePass, 0.55, 0.35, 0.15);
+    this.bloomPass = bloomPass as unknown as BloomNodeHandle;
     pipeline.outputNode = scenePassColor.add(bloomPass);
     this.pipeline = pipeline;
 
@@ -258,17 +366,25 @@ export class AetherEngine {
     this.bindEvents(renderer.domElement);
     this.subscribeStore();
 
+    // Start the 5-second warmup grace once rendering actually begins
     const now = performance.now();
-    this.startMs = now;
+    this.qualityScaler = new QualityScaler({
+      nativeDpr: this.nativeDpr,
+      isSmallMobile,
+      initialTier,
+      mode: this.activeQualityMode,
+      startMs: now,
+    });
+    this.applyQualitySettings(this.qualityScaler.getSettings());
+
     this.lastFrameMs = now;
     this.lastTelemetryMs = now;
-    this.lastAdaptiveCheckMs = now;
 
     useAetherStore.getState().setTelemetry({
       dipoleTesla: this.dipoleState.dipoleTesla,
       peakHz: 0,
       fps: 60,
-      dpr: this.currentDpr,
+      dpr: Number(renderer.getPixelRatio().toFixed(2)),
     });
 
     renderer.setAnimationLoop(this.tick);
@@ -279,6 +395,7 @@ export class AetherEngine {
     dom.addEventListener("pointerdown", this.handlePointerDown);
     dom.addEventListener("pointerleave", this.handlePointerLeave);
     dom.addEventListener("dblclick", this.handleDoubleClick);
+    dom.addEventListener("webglcontextlost", this.handleContextLost);
 
     const resizeObserver = new ResizeObserver(() => {
       this.handleResize();
@@ -448,7 +565,9 @@ export class AetherEngine {
         dipoleTesla: this.dipoleState.dipoleTesla,
         peakHz: Math.round(s.audio.peakHz),
         fps: Math.max(1, Math.round(this.smoothedFps)),
-        dpr: this.currentDpr,
+        dpr: Number(
+          (this.renderer ? this.renderer.getPixelRatio() : this.nativeDpr).toFixed(2),
+        ),
       });
     } finally {
       this.applyingSnapshot = false;
@@ -497,10 +616,28 @@ export class AetherEngine {
 
     const savedW = Math.max(this.container.clientWidth, 1);
     const savedH = Math.max(this.container.clientHeight, 1);
-    const savedDpr = this.currentDpr;
+    const savedSettings = this.qualityScaler?.getSettings() ?? null;
+    const savedDpr = renderer.getPixelRatio();
     const savedAspect = camera.aspect;
+    const scene = this.scene;
+
+    const applyHighBloom = () => {
+      this.bloomPass?.setResolutionScale?.(0.5);
+      if (this.bloomPass) {
+        this.bloomPass.strength.value = 0.55;
+        this.bloomPass.radius.value = 0.35;
+      }
+    };
+
+    const restoreBloom = () => {
+      if (!this.bloomPass || !savedSettings) return;
+      this.bloomPass.setResolutionScale?.(savedSettings.bloomResolutionScale);
+      this.bloomPass.strength.value = savedSettings.bloomStrength;
+      this.bloomPass.radius.value = savedSettings.bloomRadius;
+    };
 
     const renderAndBlit = (w: number, h: number): HTMLCanvasElement => {
+      applyHighBloom();
       renderer.setPixelRatio(1);
       renderer.setSize(w, h, false);
       camera.aspect = w / h;
@@ -545,11 +682,16 @@ export class AetherEngine {
       }
     } finally {
       if (!this.disposed) {
-        renderer.setPixelRatio(savedDpr);
+        restoreBloom();
+        renderer.setPixelRatio(savedSettings ? savedSettings.dpr : savedDpr);
         renderer.setSize(savedW, savedH, false);
         camera.aspect = savedAspect;
         camera.updateProjectionMatrix();
-        pipeline.render();
+        if (this.useBloomPipeline || !scene) {
+          pipeline.render();
+        } else {
+          renderer.render(scene, camera);
+        }
         this.lastFrameMs = performance.now();
         renderer.setAnimationLoop(this.tick);
       }
@@ -605,6 +747,14 @@ export class AetherEngine {
       if (state.cameraResetToken !== this.lastResetToken) {
         this.lastResetToken = state.cameraResetToken;
         this.cameraResetActive = true;
+      }
+
+      if (state.qualityMode !== this.activeQualityMode) {
+        this.activeQualityMode = state.qualityMode;
+        if (this.qualityScaler) {
+          this.qualityScaler.setMode(state.qualityMode);
+          this.applyQualitySettings(this.qualityScaler.getSettings());
+        }
       }
     });
   }
@@ -671,52 +821,58 @@ export class AetherEngine {
     this.cameraResetActive = true;
   };
 
+  private readonly handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    if (this.disposed) return;
+    this.renderer?.setAnimationLoop(null);
+    useAetherStore.getState().setRendererError({
+      reason: "context-lost",
+      title: "Graphics Context Interrupted",
+      message:
+        "The browser reclaimed the GPU context. Reload to restore the ferrofluid sculpture.",
+    });
+  };
+
+  private applyQualitySettings(settings: QualityRenderSettings): void {
+    this.useBloomPipeline = settings.useBloomPipeline;
+
+    if (this.bloomPass) {
+      this.bloomPass.setResolutionScale?.(settings.bloomResolutionScale);
+      this.bloomPass.strength.value = settings.bloomStrength;
+      this.bloomPass.radius.value = settings.bloomRadius;
+    }
+
+    const renderer = this.renderer;
+    if (renderer && Math.abs(renderer.getPixelRatio() - settings.dpr) > 1e-4) {
+      renderer.setPixelRatio(settings.dpr);
+      const width = Math.max(this.container.clientWidth, 1);
+      const height = Math.max(this.container.clientHeight, 1);
+      renderer.setSize(width, height, false);
+    }
+
+    const store = useAetherStore.getState();
+    if (store.qualityTier !== settings.tier) {
+      store.setQualityTier(settings.tier);
+    }
+  }
+
   private handleResize(): void {
     const renderer = this.renderer;
     const camera = this.camera;
     if (!renderer || !camera || this.disposed) return;
+
+    this.nativeDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const hints = getDeviceHints();
+    const isSmallMobile = hints.isCoarsePointer && hints.viewportMinDim <= 768;
+    if (this.qualityScaler?.setNativeProfile(this.nativeDpr, isSmallMobile)) {
+      renderer.setPixelRatio(this.qualityScaler.getSettings().dpr);
+    }
 
     const width = Math.max(this.container.clientWidth, 1);
     const height = Math.max(this.container.clientHeight, 1);
     camera.aspect = width / height;
     camera.updateProjectionMatrix();
     renderer.setSize(width, height, false);
-  }
-
-  private updateAdaptiveDpr(nowMs: number): void {
-    // Mandatory 5-second startup warmup grace period before any downgrade
-    if (nowMs - this.startMs < WARMUP_GRACE_MS) return;
-    if (nowMs - this.lastAdaptiveCheckMs < ADAPTIVE_CHECK_INTERVAL_MS) return;
-    this.lastAdaptiveCheckMs = nowMs;
-
-    const renderer = this.renderer;
-    if (!renderer) return;
-
-    if (this.smoothedFps < 38) {
-      this.lowFpsStreak += 1;
-      this.highFpsStreak = 0;
-      if (this.lowFpsStreak >= 2 && this.currentDpr > 1.0) {
-        this.currentDpr = Math.max(1.0, Number((this.currentDpr - 0.25).toFixed(2)));
-        renderer.setPixelRatio(this.currentDpr);
-        this.handleResize();
-        this.lowFpsStreak = 0;
-      }
-    } else if (this.smoothedFps > 56) {
-      this.highFpsStreak += 1;
-      this.lowFpsStreak = 0;
-      if (this.highFpsStreak >= 3 && this.currentDpr < this.nativeDpr) {
-        this.currentDpr = Math.min(
-          this.nativeDpr,
-          Number((this.currentDpr + 0.25).toFixed(2)),
-        );
-        renderer.setPixelRatio(this.currentDpr);
-        this.handleResize();
-        this.highFpsStreak = 0;
-      }
-    } else {
-      this.lowFpsStreak = 0;
-      this.highFpsStreak = 0;
-    }
   }
 
   private readonly tick = (): void => {
@@ -840,22 +996,32 @@ export class AetherEngine {
 
     controls.update();
 
-    // Adaptive DPR check (strictly gated by 5s warmup grace period)
-    this.updateAdaptiveDpr(nowMs);
+    // Sharpness-first adaptive quality check (strictly gated by 5s warmup grace)
+    const dtMs = Math.min(Math.max(rawDt * 1000, 1), 100);
+    if (this.qualityScaler?.update(nowMs, dtMs, this.smoothedFps)) {
+      this.applyQualitySettings(this.qualityScaler.getSettings());
+    }
 
     // Throttled Zustand telemetry update (~12Hz)
     if (nowMs - this.lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
       this.lastTelemetryMs = nowMs;
       const peakHz = this.frozen ? this.frozenAudio.peakHz : this.liveAudio.peakHz;
+      const liveDpr = this.renderer
+        ? this.renderer.getPixelRatio()
+        : this.nativeDpr;
       useAetherStore.getState().setTelemetry({
         dipoleTesla: this.dipoleState.dipoleTesla,
         peakHz: Math.round(peakHz),
         fps: Math.max(1, Math.round(this.smoothedFps)),
-        dpr: this.currentDpr,
+        dpr: Number(liveDpr.toFixed(2)),
       });
     }
 
-    pipeline.render();
+    if (this.useBloomPipeline || !this.renderer || !this.scene) {
+      pipeline.render();
+    } else {
+      this.renderer.render(this.scene, camera);
+    }
   };
 
   public dispose(): void {
@@ -876,6 +1042,7 @@ export class AetherEngine {
       dom.removeEventListener("pointerdown", this.handlePointerDown);
       dom.removeEventListener("pointerleave", this.handlePointerLeave);
       dom.removeEventListener("dblclick", this.handleDoubleClick);
+      dom.removeEventListener("webglcontextlost", this.handleContextLost);
       if (dom.parentElement === this.container) {
         this.container.removeChild(dom);
       }
@@ -886,6 +1053,8 @@ export class AetherEngine {
 
     this.pipeline?.dispose();
     this.pipeline = null;
+    this.bloomPass = null;
+    this.qualityScaler = null;
 
     this.ring?.dispose();
     this.ring = null;

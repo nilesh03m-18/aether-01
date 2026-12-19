@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Upload } from "lucide-react";
+import { RotateCcw, Upload } from "lucide-react";
 import { AetherAudioEngine } from "@/audio/audioEngine";
 import { AetherHud } from "@/components/AetherHud";
 import {
@@ -19,6 +19,7 @@ export function AetherExperience() {
   const engineRef = useRef<AetherEngine | null>(null);
   const dragDepthRef = useRef(0);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+  const rendererError = useAetherStore((s) => s.rendererError);
 
   const getAudioEngine = useCallback((): AetherAudioEngine => {
     if (!audioEngineRef.current) {
@@ -46,13 +47,15 @@ export function AetherExperience() {
       instance = engine;
       engineRef.current = engine;
       try {
-        await engine.init();
-        if (cancelled) return;
+        const searchParams = new URLSearchParams(window.location.search);
+        const rendererParam = searchParams.get("renderer")?.toLowerCase();
+        const forceWebGL =
+          rendererParam === "webgl" || rendererParam === "webgl2";
+        await engine.init({ forceWebGL });
+        if (cancelled || useAetherStore.getState().rendererError) return;
 
         // Hydrate deterministic URL preset (?s=v1_...) when present
-        const presetToken = new URLSearchParams(window.location.search).get(
-          PRESET_QUERY_PARAM,
-        );
+        const presetToken = searchParams.get(PRESET_QUERY_PARAM);
         if (presetToken !== null) {
           const decoded = decodeSculpturePreset(presetToken);
           if (decoded.ok) {
@@ -66,6 +69,14 @@ export function AetherExperience() {
       } catch (err) {
         if (!cancelled) {
           console.error("AETHER // 01 renderer initialization failed:", err);
+          if (!useAetherStore.getState().rendererError) {
+            useAetherStore.getState().setRendererError({
+              reason: "init-failed",
+              title: "Renderer Initialization Failed",
+              message:
+                "Unable to start the 3D WebGPU/WebGL2 engine in this browser window.",
+            });
+          }
         }
       }
     });
@@ -262,6 +273,60 @@ export function AetherExperience() {
         getAudioEngine={getAudioEngine}
         getSceneEngine={getSceneEngine}
       />
+
+      {/* Frosted Liquid Glass recovery overlay for unsupported GPU or context loss */}
+      {rendererError && (
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="aether-renderer-error-title"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-[#050608]/88 p-6 backdrop-blur-xl"
+        >
+          <div className="liquid-glass w-full max-w-md rounded-3xl px-7 py-6 text-center">
+            <div className="relative z-10 flex flex-col items-center gap-3.5">
+              <span className="inline-flex items-center gap-2 rounded-full border border-white/[0.14] bg-white/[0.05] px-3 py-1 font-mono text-[10px] tracking-[0.16em] text-sky-200/85 uppercase">
+                <span className="h-1.5 w-1.5 rounded-full bg-sky-200/80" />
+                AETHER // 01
+              </span>
+              <h2
+                id="aether-renderer-error-title"
+                className="text-[18px] font-medium tracking-[-0.01em] text-white/95"
+              >
+                {rendererError.title}
+              </h2>
+              <p className="text-[13px] leading-relaxed text-white/68">
+                {rendererError.message}
+              </p>
+              <p className="font-mono text-[10px] tracking-[0.08em] text-white/44 uppercase">
+                Ensure hardware acceleration is enabled or try WebGL2 mode
+              </p>
+              <div className="mt-1 flex items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="liquid-glass-cta flex h-9 cursor-pointer items-center gap-2 rounded-full px-5 text-[12px] font-medium text-white/95"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  <span>Reload Studio</span>
+                </button>
+                {rendererError.reason !== "unsupported" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextUrl = new URL(window.location.href);
+                      nextUrl.searchParams.set("renderer", "webgl");
+                      window.location.assign(nextUrl.toString());
+                    }}
+                    className="flex h-9 cursor-pointer items-center rounded-full border border-white/[0.16] bg-white/[0.06] px-4 text-[12px] font-medium text-white/82 transition hover:border-sky-200/35 hover:bg-white/[0.12] hover:text-white"
+                  >
+                    Try WebGL2
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

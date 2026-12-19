@@ -9,6 +9,7 @@ import {
 import {
   Box,
   Download,
+  Gauge,
   HelpCircle,
   Image as ImageIcon,
   Link2,
@@ -93,6 +94,8 @@ export function AetherHud({ getAudioEngine, getSceneEngine }: AetherHudProps) {
   const wallpaperStyle = useAetherStore((s) => s.wallpaperStyle);
   const isExportingGlb = useAetherStore((s) => s.isExportingGlb);
   const isExportingWallpaper = useAetherStore((s) => s.isExportingWallpaper);
+  const qualityMode = useAetherStore((s) => s.qualityMode);
+  const qualityTier = useAetherStore((s) => s.qualityTier);
   const helpOpen = useAetherStore((s) => s.helpOpen);
   const telemetry = useAetherStore((s) => s.telemetry);
 
@@ -109,6 +112,7 @@ export function AetherHud({ getAudioEngine, getSceneEngine }: AetherHudProps) {
   const setWallpaperStyle = useAetherStore((s) => s.setWallpaperStyle);
   const setIsExportingGlb = useAetherStore((s) => s.setIsExportingGlb);
   const setIsExportingWallpaper = useAetherStore((s) => s.setIsExportingWallpaper);
+  const setQualityMode = useAetherStore((s) => s.setQualityMode);
   const toggleHelp = useAetherStore((s) => s.toggleHelp);
   const setHelpOpen = useAetherStore((s) => s.setHelpOpen);
 
@@ -159,14 +163,14 @@ export function AetherHud({ getAudioEngine, getSceneEngine }: AetherHudProps) {
     backend === "webgpu"
       ? "#7DD3FC"
       : backend === "webgl2"
-        ? "#6EE7B7"
+        ? "#A7F3D0"
         : "rgba(226, 232, 240, 0.55)";
 
   const statusDotGlow =
     backend === "webgpu"
       ? "0 0 10px rgba(125, 211, 252, 0.85)"
       : backend === "webgl2"
-        ? "0 0 10px rgba(110, 231, 183, 0.78)"
+        ? "0 0 10px rgba(167, 243, 208, 0.78)"
         : "none";
 
   const audioButtonActive =
@@ -848,6 +852,49 @@ export function AetherHud({ getAudioEngine, getSceneEngine }: AetherHudProps) {
                       {preset.shortLabel}
                     </button>
                   ))}
+                </div>
+              </div>
+
+              {/* Render Quality Row */}
+              <div className="space-y-2 border-t border-white/[0.08] pt-3">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-[11px] font-medium text-white/78">
+                    <Gauge className="h-3.5 w-3.5 text-white/62" strokeWidth={1.75} />
+                    <span>Quality</span>
+                  </span>
+                  <span className="font-mono text-[9px] tracking-[0.10em] text-white/46 uppercase tabular-nums">
+                    {qualityMode === "AUTO" ? `AUTO · ${qualityTier}` : qualityTier}
+                  </span>
+                </div>
+                <div
+                  role="group"
+                  aria-label="Render quality mode"
+                  className="grid grid-cols-3 rounded-full border border-white/[0.10] bg-white/[0.04] p-0.5"
+                >
+                  {(
+                    [
+                      { id: "AUTO", label: "Auto" },
+                      { id: "HIGH", label: "High" },
+                      { id: "ECO", label: "Eco" },
+                    ] as const
+                  ).map((opt) => {
+                    const active = qualityMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setQualityMode(opt.id)}
+                        className={`h-6 cursor-pointer rounded-full text-[10px] font-medium tracking-[0.03em] transition-colors ${
+                          active
+                            ? "bg-white/[0.18] text-white"
+                            : "text-white/55 hover:text-white/85"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
