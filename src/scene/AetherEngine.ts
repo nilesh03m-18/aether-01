@@ -1,0 +1,562 @@
+import * as THREE from "three/webgpu";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { bloom } from "three/addons/tsl/display/BloomNode.js";
+import { emissive, mrt, output, pass } from "three/tsl";
+import { useAetherStore } from "@/store/useAetherStore";
+import { createContainmentRing, type ContainmentRing } from "./containmentRing";
+import { createFerroFieldGraph, createFerroGeometry } from "./ferroField";
+import {
+  createInitialDipoleState,
+  stepDipoleSpring,
+  type Vec3Tuple,
+} from "./ferroFieldMath";
+import {
+  createFerroMaterial,
+  type FerroMaterialController,
+} from "./ferroMaterial";
+import {
+  MATERIAL_MORPH_DURATION_MS,
+  MATERIAL_PRESETS,
+  cloneMaterialParams,
+  easeInOutCubic,
+  lerpMaterialParamsInto,
+  type MaterialId,
+  type MaterialParams,
+} from "./materialPresets";
+import {
+  createStudioEnvironment,
+  type StudioEnvironment,
+} from "./studioEnvironment";
+
+const HERO_CAMERA_POS: readonly [number, number, number] = [0, 3.05, 4.45];
+const HERO_CAMERA_TARGET: readonly [number, number, number] = [0, 0, 0];
+const WARMUP_GRACE_MS = 5000;
+const TELEMETRY_INTERVAL_MS = 250;
+const ADAPTIVE_CHECK_INTERVAL_MS = 1200;
+
+interface BackendShape {
+  isWebGPUBackend?: boolean;
+}
+
+/**
+ * Self-contained vanilla `three/webgpu` + `three/tsl` controller for
+ * AETHER // 01. Mounted strictly inside a `"use client"` component via
+ * dynamic import inside `useEffect`.
+ */
+export class AetherEngine {
+  private readonly container: HTMLElement;
+  private disposed = false;
+
+  private renderer: THREE.WebGPURenderer | null = null;
+  private pipeline: THREE.RenderPipeline | null = null;
+  private scene: THREE.Scene | null = null;
+  private camera: THREE.PerspectiveCamera | null = null;
+  private controls: OrbitControls | null = null;
+  private studioEnv: StudioEnvironment | null = null;
+  private ring: ContainmentRing | null = null;
+  private ferroGeo: THREE.BufferGeometry | null = null;
+  private ferroMat: FerroMaterialController | null = null;
+  private ferroUniforms: ReturnType<typeof createFerroFieldGraph>["uniforms"] | null =
+    null;
+
+  private resizeObserver: ResizeObserver | null = null;
+  private unsubscribeStore: (() => void) | null = null;
+
+  // Animation & timing state
+  private lastFrameMs = 0;
+  private startMs = 0;
+  private elapsed = 0;
+  private frozen = false;
+  private freezeTimestamp = 0;
+
+  // Rolling FPS & adaptive DPR (strict 5-second startup warmup grace)
+  private frameCounter = 0;
+  private fpsSampleAccum = 0;
+  private smoothedFps = 60;
+  private currentDpr = 1;
+  private nativeDpr = 1;
+  private lastTelemetryMs = 0;
+  private lastAdaptiveCheckMs = 0;
+  private lowFpsStreak = 0;
+  private highFpsStreak = 0;
+
+  // Smooth 450ms material morph state (zero-allocation buffers)
+  private currentMatParams: MaterialParams;
+  private fromMatParams: MaterialParams;
+  private toMatParams: MaterialParams;
+  private morphStartMs = 0;
+  private isMorphing = false;
+  private activeMaterial: MaterialId;
+
+  // Pre-allocated camera reset lerp targets
+  private cameraResetActive = false;
+  private readonly resetCamGoal = new THREE.Vector3(...HERO_CAMERA_POS);
+  private readonly resetTargetGoal = new THREE.Vector3(...HERO_CAMERA_TARGET);
+
+  // Pre-allocated magnetic dipole pointer raycasting state (ZERO GC in loop)
+  private readonly dipoleState = createInitialDipoleState();
+  private readonly pointerNdc = new THREE.Vector2(0, 0);
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly dipolePlane = new THREE.Plane();
+  private readonly planeNormal = new THREE.Vector3();
+  private readonly planeOrigin = new THREE.Vector3(0, 0, 0);
+  private readonly rayHit = new THREE.Vector3();
+  private readonly targetDipoleDir: Vec3Tuple = [0, 0.85, 0.52];
+  private targetDipoleStrength = 0.42;
+  private pointerActive = false;
+  private lastResetToken = 0;
+
+  constructor(container: HTMLElement) {
+    this.container = container;
+    const state = useAetherStore.getState();
+    this.activeMaterial = state.activeMaterial;
+    this.frozen = state.frozen;
+    this.lastResetToken = state.cameraResetToken;
+
+    const initialPreset = MATERIAL_PRESETS[this.activeMaterial];
+    this.currentMatParams = cloneMaterialParams(initialPreset);
+    this.fromMatParams = cloneMaterialParams(initialPreset);
+    this.toMatParams = cloneMaterialParams(initialPreset);
+  }
+
+  public async init(): Promise<void> {
+    if (this.disposed) return;
+
+    const width = Math.max(this.container.clientWidth, 1);
+    const height = Math.max(this.container.clientHeight, 1);
+
+    this.nativeDpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.currentDpr = this.nativeDpr;
+
+    const renderer = new THREE.WebGPURenderer({
+      antialias: true,
+      powerPreference: "high-performance",
+    });
+    renderer.setPixelRatio(this.currentDpr);
+    renderer.setSize(width, height, false);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.domElement.style.width = "100%";
+    renderer.domElement.style.height = "100%";
+    renderer.domElement.style.display = "block";
+    renderer.domElement.style.outline = "none";
+    renderer.domElement.style.touchAction = "none";
+
+    await renderer.init();
+
+    // React StrictMode double-mount safety check
+    if (this.disposed) {
+      renderer.dispose();
+      return;
+    }
+
+    this.renderer = renderer;
+    this.container.appendChild(renderer.domElement);
+
+    // Detect live rendering backend safely
+    const backend = renderer.backend as BackendShape | undefined;
+    const isWebGPU = backend?.isWebGPUBackend === true;
+    useAetherStore.getState().setBackend(isWebGPU ? "webgpu" : "webgl2");
+
+    // Scene & Camera
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color("#050608");
+    this.scene = scene;
+
+    const camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 60);
+    camera.position.set(...HERO_CAMERA_POS);
+    this.camera = camera;
+
+    // Damped OrbitControls keeping the camera safely outside the ferrofluid ring
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.06;
+    controls.enablePan = false;
+    controls.minDistance = 3.6;
+    controls.maxDistance = 9.5;
+    controls.maxPolarAngle = Math.PI * 0.85;
+    controls.minPolarAngle = 0.08;
+    controls.target.set(...HERO_CAMERA_TARGET);
+    controls.update();
+    this.controls = controls;
+
+    // Procedural Studio Softbox PMREM (zero external HDR assets)
+    const studioEnv = createStudioEnvironment(renderer);
+    this.studioEnv = studioEnv;
+    scene.environment = studioEnv.envMap;
+    scene.environmentIntensity = 1.18;
+
+    // Precision Dual-Gimbal Containment Ring
+    const ring = createContainmentRing();
+    this.ring = ring;
+    scene.add(ring.group);
+
+    // High-tessellation indexed TSL Ferrofluid Core
+    const ferroGeo = createFerroGeometry(72);
+    this.ferroGeo = ferroGeo;
+
+    const fieldGraph = createFerroFieldGraph();
+    this.ferroUniforms = fieldGraph.uniforms;
+
+    const ferroMat = createFerroMaterial(fieldGraph, this.currentMatParams);
+    this.ferroMat = ferroMat;
+
+    const ferroMesh = new THREE.Mesh(ferroGeo, ferroMat.material);
+    ferroMesh.name = "AetherFerrofluidCore";
+    // Displaced spikes exceed unit sphere bounds — disable frustum culling
+    ferroMesh.frustumCulled = false;
+    scene.add(ferroMesh);
+
+    // Subtle key/rim physical lights complementing PMREM reflections
+    const keyLight = new THREE.DirectionalLight("#f2f6ff", 0.9);
+    keyLight.position.set(2.5, 6.0, 4.5);
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight("#a8d5ff", 0.45);
+    rimLight.position.set(-4.5, 3.0, -5.0);
+    scene.add(rimLight);
+
+    // Selective MRT Bloom via THREE.RenderPipeline
+    const pipeline = new THREE.RenderPipeline(renderer);
+    const scenePass = pass(scene, camera);
+    scenePass.setMRT(mrt({ output, emissive }));
+
+    const scenePassColor = scenePass.getTextureNode("output");
+    const emissivePass = scenePass.getTextureNode("emissive");
+    const bloomPass = bloom(emissivePass, 0.55, 0.35, 0.15);
+    pipeline.outputNode = scenePassColor.add(bloomPass);
+    this.pipeline = pipeline;
+
+    // Wire store subscriptions & DOM events
+    this.bindEvents(renderer.domElement);
+    this.subscribeStore();
+
+    const now = performance.now();
+    this.startMs = now;
+    this.lastFrameMs = now;
+    this.lastTelemetryMs = now;
+    this.lastAdaptiveCheckMs = now;
+
+    useAetherStore.getState().setTelemetry({
+      dipoleTesla: this.dipoleState.dipoleTesla,
+      fps: 60,
+      dpr: this.currentDpr,
+    });
+
+    renderer.setAnimationLoop(this.tick);
+  }
+
+  private bindEvents(dom: HTMLCanvasElement): void {
+    dom.addEventListener("pointermove", this.handlePointerMove);
+    dom.addEventListener("pointerdown", this.handlePointerDown);
+    dom.addEventListener("pointerleave", this.handlePointerLeave);
+    dom.addEventListener("dblclick", this.handleDoubleClick);
+
+    const resizeObserver = new ResizeObserver(() => {
+      this.handleResize();
+    });
+    resizeObserver.observe(this.container);
+    this.resizeObserver = resizeObserver;
+  }
+
+  private subscribeStore(): void {
+    this.unsubscribeStore = useAetherStore.subscribe((state) => {
+      if (state.activeMaterial !== this.activeMaterial) {
+        this.beginMaterialMorph(state.activeMaterial);
+      }
+
+      if (state.frozen !== this.frozen) {
+        this.frozen = state.frozen;
+        if (this.frozen) {
+          this.freezeTimestamp = this.elapsed;
+        }
+        if (this.ferroUniforms) {
+          this.ferroUniforms.uFrozen.value = this.frozen ? 1.0 : 0.0;
+          if (this.frozen) {
+            this.ferroUniforms.uFreezeTime.value = this.freezeTimestamp;
+          }
+        }
+      }
+
+      if (state.cameraResetToken !== this.lastResetToken) {
+        this.lastResetToken = state.cameraResetToken;
+        this.cameraResetActive = true;
+      }
+    });
+  }
+
+  private beginMaterialMorph(nextId: MaterialId): void {
+    this.activeMaterial = nextId;
+    this.fromMatParams = cloneMaterialParams(this.currentMatParams);
+    this.toMatParams = cloneMaterialParams(MATERIAL_PRESETS[nextId]);
+    this.morphStartMs = performance.now();
+    this.isMorphing = true;
+  }
+
+  private updateDipoleTargetFromPointer(clientX: number, clientY: number): void {
+    const camera = this.camera;
+    const renderer = this.renderer;
+    if (!camera || !renderer) return;
+
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    this.pointerNdc.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -(((clientY - rect.top) / rect.height) * 2 - 1),
+    );
+
+    this.raycaster.setFromCamera(this.pointerNdc, camera);
+    this.planeNormal.copy(camera.position).normalize();
+    this.dipolePlane.setFromNormalAndCoplanarPoint(
+      this.planeNormal,
+      this.planeOrigin,
+    );
+
+    if (this.raycaster.ray.intersectPlane(this.dipolePlane, this.rayHit)) {
+      const dist = this.rayHit.length();
+      // Gently bias pull vector slightly toward the viewer for tactile eruption
+      const biasX = this.rayHit.x + this.planeNormal.x * 0.85;
+      const biasY = this.rayHit.y + this.planeNormal.y * 0.85;
+      const biasZ = this.rayHit.z + this.planeNormal.z * 0.85;
+      const inv = 1 / Math.max(Math.hypot(biasX, biasY, biasZ), 1e-5);
+      this.targetDipoleDir[0] = biasX * inv;
+      this.targetDipoleDir[1] = biasY * inv;
+      this.targetDipoleDir[2] = biasZ * inv;
+      this.targetDipoleStrength = Math.min(1.0, 0.45 + Math.min(dist, 2.5) * 0.24);
+      this.pointerActive = true;
+    }
+  }
+
+  private readonly handlePointerMove = (e: PointerEvent): void => {
+    this.updateDipoleTargetFromPointer(e.clientX, e.clientY);
+  };
+
+  private readonly handlePointerDown = (e: PointerEvent): void => {
+    // Cancel animated reset as soon as user grabs the orbit controls
+    this.cameraResetActive = false;
+    this.updateDipoleTargetFromPointer(e.clientX, e.clientY);
+  };
+
+  private readonly handlePointerLeave = (): void => {
+    this.pointerActive = false;
+    this.targetDipoleStrength = 0.42;
+  };
+
+  private readonly handleDoubleClick = (): void => {
+    this.cameraResetActive = true;
+  };
+
+  private handleResize(): void {
+    const renderer = this.renderer;
+    const camera = this.camera;
+    if (!renderer || !camera || this.disposed) return;
+
+    const width = Math.max(this.container.clientWidth, 1);
+    const height = Math.max(this.container.clientHeight, 1);
+    camera.aspect = width / height;
+    camera.updateProjectionMatrix();
+    renderer.setSize(width, height, false);
+  }
+
+  private updateAdaptiveDpr(nowMs: number): void {
+    // Mandatory 5-second startup warmup grace period before any downgrade
+    if (nowMs - this.startMs < WARMUP_GRACE_MS) return;
+    if (nowMs - this.lastAdaptiveCheckMs < ADAPTIVE_CHECK_INTERVAL_MS) return;
+    this.lastAdaptiveCheckMs = nowMs;
+
+    const renderer = this.renderer;
+    if (!renderer) return;
+
+    if (this.smoothedFps < 38) {
+      this.lowFpsStreak += 1;
+      this.highFpsStreak = 0;
+      if (this.lowFpsStreak >= 2 && this.currentDpr > 1.0) {
+        this.currentDpr = Math.max(1.0, Number((this.currentDpr - 0.25).toFixed(2)));
+        renderer.setPixelRatio(this.currentDpr);
+        this.handleResize();
+        this.lowFpsStreak = 0;
+      }
+    } else if (this.smoothedFps > 56) {
+      this.highFpsStreak += 1;
+      this.lowFpsStreak = 0;
+      if (this.highFpsStreak >= 3 && this.currentDpr < this.nativeDpr) {
+        this.currentDpr = Math.min(
+          this.nativeDpr,
+          Number((this.currentDpr + 0.25).toFixed(2)),
+        );
+        renderer.setPixelRatio(this.currentDpr);
+        this.handleResize();
+        this.highFpsStreak = 0;
+      }
+    } else {
+      this.lowFpsStreak = 0;
+      this.highFpsStreak = 0;
+    }
+  }
+
+  private readonly tick = (): void => {
+    if (this.disposed) return;
+    const pipeline = this.pipeline;
+    const controls = this.controls;
+    const camera = this.camera;
+    const ferroUniforms = this.ferroUniforms;
+    const ferroMat = this.ferroMat;
+    const ring = this.ring;
+
+    if (!pipeline || !controls || !camera || !ferroUniforms || !ferroMat || !ring) {
+      return;
+    }
+
+    const nowMs = performance.now();
+    const rawDt = (nowMs - this.lastFrameMs) / 1000;
+    this.lastFrameMs = nowMs;
+    const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+
+    // Accumulate FPS sample
+    this.frameCounter += 1;
+    this.fpsSampleAccum += rawDt > 0 ? rawDt : dt;
+    if (this.fpsSampleAccum >= 0.25) {
+      const sampleFps = this.frameCounter / this.fpsSampleAccum;
+      this.smoothedFps += (sampleFps - this.smoothedFps) * 0.35;
+      this.frameCounter = 0;
+      this.fpsSampleAccum = 0;
+    }
+
+    // Advance core sculpture clock when unfrozen
+    if (!this.frozen) {
+      this.elapsed += dt;
+      ferroUniforms.uTime.value = this.elapsed;
+
+      // Gentle serene idle dipole orbit when cursor is away
+      if (!this.pointerActive) {
+        const idleAngle = this.elapsed * 0.32;
+        this.targetDipoleDir[0] = Math.sin(idleAngle) * 0.42;
+        this.targetDipoleDir[1] = 0.78 + Math.cos(idleAngle * 0.6) * 0.1;
+        this.targetDipoleDir[2] = 0.46 + Math.cos(idleAngle) * 0.22;
+        this.targetDipoleStrength = 0.42;
+      }
+
+      stepDipoleSpring(
+        this.dipoleState,
+        this.targetDipoleDir,
+        this.targetDipoleStrength,
+        dt,
+      );
+
+      ferroUniforms.uDipoleDir.value.set(
+        this.dipoleState.dir[0],
+        this.dipoleState.dir[1],
+        this.dipoleState.dir[2],
+      );
+      ferroUniforms.uDipoleVel.value.set(
+        this.dipoleState.vel[0],
+        this.dipoleState.vel[1],
+        this.dipoleState.vel[2],
+      );
+      ferroUniforms.uDipoleStrength.value = this.dipoleState.strength;
+    }
+
+    // Smooth 450ms material morph (works even while sculpture is frozen!)
+    if (this.isMorphing) {
+      const rawProgress = (nowMs - this.morphStartMs) / MATERIAL_MORPH_DURATION_MS;
+      const eased = easeInOutCubic(rawProgress);
+      lerpMaterialParamsInto(
+        this.currentMatParams,
+        this.fromMatParams,
+        this.toMatParams,
+        eased,
+      );
+      ferroMat.applyParams(this.currentMatParams);
+      if (rawProgress >= 1) {
+        this.isMorphing = false;
+      }
+    }
+
+    // Update dual-gimbal containment ring
+    ring.update(dt, this.elapsed, this.frozen, this.dipoleState.strength);
+
+    // Smooth animated camera reset on double-click or `R`
+    if (this.cameraResetActive) {
+      const alpha = 1 - Math.exp(-dt * 7.5);
+      camera.position.lerp(this.resetCamGoal, alpha);
+      controls.target.lerp(this.resetTargetGoal, alpha);
+      if (
+        camera.position.distanceTo(this.resetCamGoal) < 0.015 &&
+        controls.target.distanceTo(this.resetTargetGoal) < 0.015
+      ) {
+        camera.position.copy(this.resetCamGoal);
+        controls.target.copy(this.resetTargetGoal);
+        this.cameraResetActive = false;
+      }
+    }
+
+    controls.update();
+
+    // Adaptive DPR check (strictly gated by 5s warmup grace period)
+    this.updateAdaptiveDpr(nowMs);
+
+    // Throttled Zustand telemetry update (~4Hz)
+    if (nowMs - this.lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
+      this.lastTelemetryMs = nowMs;
+      useAetherStore.getState().setTelemetry({
+        dipoleTesla: this.dipoleState.dipoleTesla,
+        fps: Math.max(1, Math.round(this.smoothedFps)),
+        dpr: this.currentDpr,
+      });
+    }
+
+    pipeline.render();
+  };
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    this.unsubscribeStore?.();
+    this.unsubscribeStore = null;
+
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+
+    const renderer = this.renderer;
+    if (renderer) {
+      renderer.setAnimationLoop(null);
+      const dom = renderer.domElement;
+      dom.removeEventListener("pointermove", this.handlePointerMove);
+      dom.removeEventListener("pointerdown", this.handlePointerDown);
+      dom.removeEventListener("pointerleave", this.handlePointerLeave);
+      dom.removeEventListener("dblclick", this.handleDoubleClick);
+      if (dom.parentElement === this.container) {
+        this.container.removeChild(dom);
+      }
+    }
+
+    this.controls?.dispose();
+    this.controls = null;
+
+    this.pipeline?.dispose();
+    this.pipeline = null;
+
+    this.ring?.dispose();
+    this.ring = null;
+
+    this.ferroGeo?.dispose();
+    this.ferroGeo = null;
+
+    this.ferroMat?.dispose();
+    this.ferroMat = null;
+
+    this.studioEnv?.dispose();
+    this.studioEnv = null;
+
+    if (this.renderer) {
+      this.renderer.dispose();
+      this.renderer = null;
+    }
+
+    this.scene = null;
+    this.camera = null;
+    this.ferroUniforms = null;
+  }
+}
